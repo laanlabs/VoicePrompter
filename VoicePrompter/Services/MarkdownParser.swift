@@ -11,7 +11,10 @@ struct MarkdownParser {
     /// Extract plain text from markdown, removing all markdown syntax
     static func extractPlainText(from markdown: String) -> String {
         var text = markdown
-        
+
+        // Remove HTML comments (<!-- notes that are not read aloud -->)
+        text = text.replacingOccurrences(of: #"<!--[\s\S]*?-->"#, with: "", options: .regularExpression)
+
         // Remove code blocks (```...```)
         text = text.replacingOccurrences(of: #"```[\s\S]*?```"#, with: "", options: .regularExpression)
         
@@ -28,6 +31,11 @@ struct MarkdownParser {
         let lines = text.components(separatedBy: .newlines)
         let processedLines = lines.map { line -> String in
             var processedLine = line
+
+            // Horizontal rules (---, ***, ___) are layout, not speech
+            if processedLine.range(of: #"^\s*([-*_])(\s*\1){2,}\s*$"#, options: .regularExpression) != nil {
+                return ""
+            }
             
             // Remove heading markers (#, ##, ###)
             if let match = processedLine.range(of: #"^#{1,6}\s+"#, options: .regularExpression) {
@@ -58,6 +66,9 @@ struct MarkdownParser {
         text = text.replacingOccurrences(of: #"(?<!\*)\*([^\*]+)\*(?!\*)"#, with: "$1", options: .regularExpression)
         text = text.replacingOccurrences(of: #"__([^_]+)__"#, with: "$1", options: .regularExpression)
         text = text.replacingOccurrences(of: #"(?<!_)_([^_]+)_(?!_)"#, with: "$1", options: .regularExpression)
+
+        // Remove strikethrough markers (~~text~~ -> text)
+        text = text.replacingOccurrences(of: #"~~([^~]+)~~"#, with: "$1", options: .regularExpression)
         
         // Clean up extra whitespace
         text = text.replacingOccurrences(of: #"\n\s*\n"#, with: "\n", options: .regularExpression)
@@ -86,8 +97,11 @@ struct MarkdownParser {
                 continue
             }
             
-            // Split line into words
+            // Split line into words. Dashes glued to words ("pause—then") become
+            // their own display word so both neighbours can still be matched.
             let words = trimmedLine
+                .replacingOccurrences(of: "\u{2014}", with: " \u{2014} ")
+                .replacingOccurrences(of: "\u{2013}", with: " \u{2013} ")
                 .replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
                 .split(separator: " ")
                 .map { String($0) }
@@ -109,29 +123,14 @@ struct MarkdownParser {
         return result
     }
     
-    /// Tokenize plain text into word array for matching
-    /// Normalizes text by removing punctuation and lowercasing
-    /// Keeps line break markers to maintain alignment with display words
+    /// Tokenize plain text into word array for matching.
+    /// The result has exactly one entry per `splitForDisplay` word so indexes line up:
+    /// line breaks stay "\n", and a word made only of punctuation (such as "—")
+    /// becomes "" rather than being dropped.
     static func tokenize(_ text: String) -> [String] {
-        // First split the same way as splitForDisplay to ensure consistent word count
-        let displayWords = splitForDisplay(text)
-        
-        // Then normalize each word individually (keeping line break markers)
-        return displayWords.map { word in
-            // Keep line break markers as-is
-            if word == "\n" {
-                return "\n"
-            }
-            
-            // Clean common Whisper artifacts from individual words
-            var cleaned = word.lowercased()
-            
-            // Remove leading/trailing punctuation but keep apostrophes in middle
-            cleaned = cleaned.replacingOccurrences(of: #"^[^\w']+"#, with: "", options: .regularExpression)
-            cleaned = cleaned.replacingOccurrences(of: #"[^\w']+$"#, with: "", options: .regularExpression)
-            
-            return cleaned
-        }.filter { !$0.isEmpty }
+        splitForDisplay(text).map { word in
+            word == "\n" ? "\n" : normalizeWord(word)
+        }
     }
     
     /// Tokenize transcribed text (from Whisper) - more aggressive noise filtering
@@ -151,12 +150,23 @@ struct MarkdownParser {
         }
         
         // Split and normalize
-        return splitForDisplay(cleaned).map { word in
-            var normalized = word.lowercased()
-            normalized = normalized.replacingOccurrences(of: #"^[^\w']+"#, with: "", options: .regularExpression)
-            normalized = normalized.replacingOccurrences(of: #"[^\w']+$"#, with: "", options: .regularExpression)
-            return normalized
-        }.filter { !$0.isEmpty && $0.count >= 1 }
+        return splitForDisplay(cleaned)
+            .map(normalizeWord)
+            .filter { !$0.isEmpty }
     }
-    
+
+    /// Lowercase a word and strip surrounding punctuation, keeping inner apostrophes.
+    /// Smart quotes typed by the iOS keyboard are folded to the straight apostrophe
+    /// Whisper produces, so "don’t" in a script matches "don't" from speech.
+    static func normalizeWord(_ word: String) -> String {
+        var cleaned = word.lowercased()
+        cleaned = cleaned.replacingOccurrences(of: "[\u{2018}\u{2019}\u{02BC}`´]", with: "'", options: .regularExpression)
+        cleaned = cleaned.replacingOccurrences(of: #"^[^\w']+"#, with: "", options: .regularExpression)
+        cleaned = cleaned.replacingOccurrences(of: #"[^\w']+$"#, with: "", options: .regularExpression)
+        // A bare quote mark is punctuation, not a word
+        if cleaned.allSatisfy({ $0 == "'" }) {
+            return ""
+        }
+        return cleaned
+    }
 }

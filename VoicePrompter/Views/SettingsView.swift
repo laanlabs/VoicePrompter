@@ -10,6 +10,15 @@ import SwiftUI
 struct SettingsView: View {
     @Environment(\.dismiss) private var dismiss
     @StateObject private var settings = AppSettings()
+
+    private var appVersion: String {
+        let info = Bundle.main.infoDictionary
+        let version = info?["CFBundleShortVersionString"] as? String ?? "1.0"
+        if let build = info?["CFBundleVersion"] as? String {
+            return "\(version) (\(build))"
+        }
+        return version
+    }
     
     var body: some View {
         NavigationStack {
@@ -87,7 +96,7 @@ struct SettingsView: View {
                     HStack {
                         Text("Version")
                         Spacer()
-                        Text("1.0")
+                        Text(appVersion)
                             .foregroundColor(.secondary)
                     }
                 }

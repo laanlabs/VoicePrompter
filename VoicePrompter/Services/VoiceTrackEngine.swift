@@ -14,6 +14,7 @@ enum VoiceTrackState: Equatable {
     case listening
     case matched
     case paused
+    case interrupted
     case error(String)
 }
 
@@ -36,6 +37,9 @@ class VoiceTrackEngine: ObservableObject {
     @Published var lastMatchDebug: String = ""
     @Published var currentInputSource: AudioInputSource?
     @Published var availableInputSources: [AudioInputSource] = []
+    /// True when the last startup failed because microphone access is denied,
+    /// so the UI can offer the Settings app instead of a retry that cannot succeed.
+    @Published private(set) var isMicrophoneDenied = false
 
     private let audioCapture: any AudioCapturing
     let whisperService: WhisperService
@@ -45,11 +49,42 @@ class VoiceTrackEngine: ObservableObject {
     private var transcriptionTask: Task<Void, Never>?
     private var isRunning = false
     private var startupTask: Task<Void, Error>?
+    /// Bumped whenever capture stops so a transcription that finishes late
+    /// cannot touch a newer session.
+    private var sessionGeneration = 0
+    private var consecutiveMisses = 0
+    private var consecutiveErrors = 0
     
-    private let bufferDuration: TimeInterval = 1.5 // Process 1.5-second chunks for faster response
+    // Audio goes to Whisper in short windows with a little overlap. A new window
+    // waits for the running transcription instead of cancelling it: cancelling
+    // threw away every result on devices where inference takes longer than one
+    // window, which made VoiceTrack look dead on older phones.
+    private let chunkDuration: TimeInterval = 1.5
+    private let overlapDuration: TimeInterval = 0.45
+    /// If inference falls behind, keep only the newest audio so matches stay
+    /// near what is being said now instead of drifting further behind.
+    private let maxBacklogDuration: TimeInterval = 3.0
     private let sampleRate: Double = 16000.0
     private let bytesPerSample = MemoryLayout<Float32>.size
     private let maxLogEntries = 20
+    private let missesBeforePause = 2
+    private let errorsBeforeStop = 3
+
+    /// Phrases Whisper tends to invent for near-silent audio. A window that is
+    /// nothing but one of these is ignored rather than matched or counted as a miss.
+    private static let hallucinationPhrases: Set<String> = [
+        "thank you", "thanks", "thank you for watching", "thanks for watching",
+        "thanks for listening", "thank you for listening", "please subscribe",
+        "subscribe", "like and subscribe", "you", "bye", "the end", "see you next time",
+    ]
+
+    static func isLikelyHallucination(_ words: [String]) -> Bool {
+        hallucinationPhrases.contains(words.joined(separator: " "))
+    }
+
+    private var chunkBytes: Int { Int(chunkDuration * sampleRate) * bytesPerSample }
+    private var overlapBytes: Int { Int(overlapDuration * sampleRate) * bytesPerSample }
+    private var maxBufferBytes: Int { Int(maxBacklogDuration * sampleRate) * bytesPerSample }
     
     convenience init() {
         self.init(whisperService: .shared, audioCapture: AudioCaptureService())
@@ -60,7 +95,7 @@ class VoiceTrackEngine: ObservableObject {
         self.audioCapture = audioCapture
         audioCapture.onAudioBuffer = { [weak self] data in
             Task { @MainActor [weak self] in
-                await self?.handleAudioBuffer(data)
+                self?.handleAudioBuffer(data)
             }
         }
         
@@ -69,6 +104,14 @@ class VoiceTrackEngine: ObservableObject {
                 self?.micLevel = level
             }
         }
+
+        audioCapture.onInterruption = { [weak self] event in
+            self?.handleInterruption(event)
+        }
+
+        audioCapture.onRouteChange = { [weak self] in
+            self?.refreshInputSources()
+        }
     }
     
     func loadScript(content: String, trackingMode: TrackingMode = .mix) {
@@ -76,9 +119,27 @@ class VoiceTrackEngine: ObservableObject {
         textMatcher.loadScript(plainText)
         textMatcher.configure(for: trackingMode)
         currentWordIndex = 0
+        consecutiveMisses = 0
         state = .idle
         transcriptionLog = []
         lastMatchDebug = ""
+    }
+
+    /// Apply a tracking mode change without losing the current position.
+    func updateTrackingMode(_ trackingMode: TrackingMode) {
+        textMatcher.configure(for: trackingMode)
+    }
+
+    /// Re-sync to a word the user tapped; tracking continues from there.
+    func jump(toWord index: Int) {
+        let lastIndex = max(0, textMatcher.wordCount - 1)
+        let clamped = max(0, min(index, lastIndex))
+        textMatcher.setPosition(clamped)
+        currentWordIndex = clamped
+        consecutiveMisses = 0
+        if isRunning, state == .matched || state == .paused {
+            state = .listening
+        }
     }
     
     /// Configure audio settings before starting
@@ -110,12 +171,17 @@ class VoiceTrackEngine: ObservableObject {
             _ = await previous.result
             try Task.checkCancellation()
         }
-        guard !isRunning else { return }
+        guard !isRunning else {
+            // Already capturing; make sure a stale status is not left on screen.
+            if case .error = state { state = .listening }
+            return
+        }
         let task: Task<Void, Error>
         if let existing = startupTask {
             task = existing
         } else {
             state = .loadingModel
+            isMicrophoneDenied = false
             task = Task {
                 defer { self.startupTask = nil }
                 do {
@@ -126,12 +192,17 @@ class VoiceTrackEngine: ObservableObject {
                     self.isModelReady = true
                     try self.audioCapture.start()
                     self.refreshInputSources()
-                    self.isRunning = true
-                    self.state = .listening
+                    self.sessionGeneration += 1
+                    self.consecutiveMisses = 0
+                    self.consecutiveErrors = 0
                     self.audioBuffer = Data()
+                    self.isRunning = true
+                    self.whisperService.beginSession()
+                    self.state = .listening
                 } catch {
                     self.audioCapture.stop()
                     self.isRunning = false
+                    self.isMicrophoneDenied = (error as? AudioCaptureError) == .microphoneDenied
                     self.state = Task.isCancelled || error is CancellationError ? .idle : .error(error.localizedDescription)
                     throw error
                 }
@@ -149,12 +220,7 @@ class VoiceTrackEngine: ObservableObject {
     func stop() {
         startupTask?.cancel()
         whisperService.cancelLoading()
-        isRunning = false
-        transcriptionTask?.cancel()
-        transcriptionTask = nil
-        audioCapture.stop()
-        audioBuffer = Data()
-        micLevel = 0
+        endCapture()
         state = .idle
     }
     
@@ -162,6 +228,7 @@ class VoiceTrackEngine: ObservableObject {
         textMatcher.reset()
         currentWordIndex = 0
         audioBuffer = Data()
+        consecutiveMisses = 0
         transcriptionLog = []
         lastMatchDebug = ""
         if isRunning {
@@ -170,97 +237,157 @@ class VoiceTrackEngine: ObservableObject {
             state = .idle
         }
     }
-    
-    private func handleAudioBuffer(_ data: Data) async {
+
+    /// Stop capture but keep the model loaded, and show why.
+    private func failSession(_ message: String) {
+        endCapture()
+        state = .error(message)
+    }
+
+    private func endCapture() {
+        sessionGeneration += 1
+        if isRunning { whisperService.endSession() }
+        isRunning = false
+        transcriptionTask?.cancel()
+        transcriptionTask = nil
+        audioCapture.stop()
+        audioBuffer = Data()
+        micLevel = 0
+    }
+
+    private func handleInterruption(_ event: AudioInterruptionEvent) {
         guard isRunning else { return }
-        
-        audioBuffer.append(data)
-        
-        // Process when we have enough audio
-        let bufferSize = Int(bufferDuration * sampleRate * Double(bytesPerSample))
-        if audioBuffer.count >= bufferSize {
-            let chunk = audioBuffer.prefix(bufferSize)
-            // Keep some overlap for better recognition
-            let removeCount = Int(Double(bufferSize) * 0.7)
-            audioBuffer.removeFirst(min(removeCount, audioBuffer.count))
-            
-            await processAudioChunk(chunk)
+        switch event {
+        case .began:
+            audioBuffer = Data()
+            micLevel = 0
+            state = .interrupted
+        case .ended(let resumed):
+            if resumed {
+                audioBuffer = Data()
+                consecutiveMisses = 0
+                state = .listening
+            } else {
+                failSession("The microphone was interrupted and couldn't restart. Tap Try Again to resume.")
+            }
         }
     }
     
-    private func processAudioChunk(_ audioData: Data) async {
-        guard isRunning else { return }
+    private func handleAudioBuffer(_ data: Data) {
+        guard isRunning, state != .interrupted else { return }
         
-        // Cancel previous transcription if still running
-        transcriptionTask?.cancel()
+        audioBuffer.append(data)
+        if audioBuffer.count > maxBufferBytes {
+            audioBuffer.removeFirst(audioBuffer.count - maxBufferBytes)
+        }
+        processPendingAudio()
+    }
+
+    /// Transcribes one window at a time. When a window finishes, the next one
+    /// starts immediately if enough audio has accumulated meanwhile.
+    private func processPendingAudio() {
+        guard isRunning, transcriptionTask == nil, audioBuffer.count >= chunkBytes else { return }
+
+        let chunk = Data(audioBuffer.prefix(chunkBytes))
+        // Keep some overlap for better recognition at the window edge
+        audioBuffer.removeFirst(chunkBytes - overlapBytes)
+
+        let generation = sessionGeneration
+        transcriptionTask = Task { [weak self] in
+            guard let self else { return }
+            await self.transcribeChunk(chunk, generation: generation)
+            guard generation == self.sessionGeneration else { return }
+            self.transcriptionTask = nil
+            self.processPendingAudio()
+        }
+    }
+    
+    private func transcribeChunk(_ audioData: Data, generation: Int) async {
+        let transcribedText: String?
+        do {
+            transcribedText = try await whisperService.transcribe(audioData)
+        } catch is CancellationError {
+            return
+        } catch {
+            guard generation == sessionGeneration, isRunning else { return }
+            consecutiveErrors += 1
+            print("❌ Transcription error \(consecutiveErrors): \(error.localizedDescription)")
+            // One failed window is noise; a run of them means recognition is broken.
+            if consecutiveErrors >= errorsBeforeStop {
+                failSession("Speech recognition stopped working. \(error.localizedDescription)")
+            }
+            return
+        }
+
+        guard generation == sessionGeneration, isRunning else { return }
+        consecutiveErrors = 0
+
+        // nil means silence or a dropped window
+        guard let transcribedText else { return }
+
+        // Clean up transcription (remove leading/trailing whitespace)
+        let cleanedText = transcribedText.trimmingCharacters(in: .whitespacesAndNewlines)
         
-        transcriptionTask = Task {
-            do {
-                guard let transcribedText = try await whisperService.transcribe(audioData) else {
-                    return
-                }
-                
-                guard !Task.isCancelled else { return }
-                
-                // Clean up transcription (remove leading/trailing whitespace)
-                let cleanedText = transcribedText.trimmingCharacters(in: .whitespacesAndNewlines)
-                
-                // Skip empty or very short transcriptions
-                guard cleanedText.count > 1 else { return }
-                
-                // Store transcription for debug display
-                lastTranscription = cleanedText
-                print("🎤 Transcribed: '\(cleanedText)'")
-                
-                // Get the tokenized words for logging
-                let heardWords = MarkdownParser.tokenize(cleanedText)
-                
-                // Match transcribed text against script
-                let matchIndex = textMatcher.findMatch(transcribedText: cleanedText)
-                
-                // Create log entry
-                let entry = TranscriptionLogEntry(
-                    timestamp: Date(),
-                    text: cleanedText,
-                    matchedIndex: matchIndex,
-                    wordsHeard: heardWords
-                )
-                
-                // Add to log (keep limited entries)
-                transcriptionLog.insert(entry, at: 0)
-                if transcriptionLog.count > maxLogEntries {
-                    transcriptionLog.removeLast()
-                }
-                
-                // Update debug info
-                if let debugInfo = textMatcher.lastDebugInfo {
-                    let scriptSample = debugInfo.scriptWordsInRange.prefix(10).joined(separator: " ")
-                    let posInfo = "Pos: \(textMatcher.getCurrentPosition())"
-                    let confInfo = "Conf: \(String(format: "%.2f", debugInfo.bestConfidence))"
-                    let proxInfo = "Prox: \(String(format: "%.2f", debugInfo.proximityBonus))"
-                    lastMatchDebug = """
-                    Heard: \(heardWords.joined(separator: " "))
-                    Script[\(debugInfo.searchRange.lowerBound)...]: \(scriptSample)
-                    \(posInfo) | \(confInfo) | \(proxInfo)
-                    """
-                }
-                
-                if let idx = matchIndex {
-                    currentWordIndex = idx
-                    state = .matched
-                    print("✅ Matched at word index: \(idx)")
-                } else {
-                    // Keep listening, don't change to paused immediately
-                    if case .matched = state {
-                        // Only pause after multiple failed matches
-                    }
-                    print("⚠️ No match found for: \(heardWords)")
-                }
-            } catch {
-                if !Task.isCancelled {
-                    state = .error(error.localizedDescription)
-                    print("❌ Error: \(error.localizedDescription)")
-                }
+        // Skip empty or very short transcriptions
+        guard cleanedText.count > 1 else { return }
+        
+        // Store transcription for debug display
+        lastTranscription = cleanedText
+        print("🎤 Transcribed: '\(cleanedText)'")
+        
+        // Get the tokenized words for logging
+        let heardWords = MarkdownParser.tokenizeTranscription(cleanedText)
+
+        if Self.isLikelyHallucination(heardWords) {
+            print("🙈 Ignoring likely hallucination: '\(cleanedText)'")
+            return
+        }
+        
+        // Match transcribed text against script
+        let match = textMatcher.findMatch(transcribedText: cleanedText)
+        
+        // Create log entry
+        let entry = TranscriptionLogEntry(
+            timestamp: Date(),
+            text: cleanedText,
+            matchedIndex: match?.endIndex,
+            wordsHeard: heardWords
+        )
+        
+        // Add to log (keep limited entries)
+        transcriptionLog.insert(entry, at: 0)
+        if transcriptionLog.count > maxLogEntries {
+            transcriptionLog.removeLast()
+        }
+        
+        // Update debug info
+        if let debugInfo = textMatcher.lastDebugInfo {
+            let scriptSample = debugInfo.scriptWordsInRange.prefix(10).joined(separator: " ")
+            let posInfo = "Pos: \(textMatcher.getCurrentPosition())"
+            let confInfo = "Conf: \(String(format: "%.2f", debugInfo.bestConfidence))"
+            let proxInfo = "Prox: \(String(format: "%.2f", debugInfo.proximityBonus))"
+            lastMatchDebug = """
+            Heard: \(heardWords.joined(separator: " "))
+            Script[\(debugInfo.searchRange.lowerBound)...]: \(scriptSample)
+            \(posInfo) | \(confInfo) | \(proxInfo)
+            """
+        }
+        
+        if let match {
+            consecutiveMisses = 0
+            // Highlight the last word heard, not the first word of the phrase,
+            // so the marker sits where the speaker is rather than a line behind.
+            currentWordIndex = match.endIndex
+            state = .matched
+            print("✅ Matched words \(match.startIndex)...\(match.endIndex)")
+        } else {
+            consecutiveMisses += 1
+            print("⚠️ No match found for: \(heardWords)")
+            // Show "Off-script" only after repeated misses so one bad window
+            // does not flicker the status.
+            if consecutiveMisses >= missesBeforePause,
+               state == .matched || state == .listening {
+                state = .paused
             }
         }
     }

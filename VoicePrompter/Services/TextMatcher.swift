@@ -57,15 +57,40 @@ struct MatchDebugInfo {
     let proximityBonus: Double
 }
 
+/// Where a transcribed phrase landed in the script.
+struct MatchResult: Equatable {
+    /// First script word of the matched phrase.
+    let startIndex: Int
+    /// Last script word that matched: the word the speaker has reached.
+    let endIndex: Int
+    let confidence: Double
+    let matchedWords: Int
+}
+
 class TextMatcher {
     private var scriptWords: [String] = []      // Normalized words for matching
     private var displayWords: [String] = []     // Original words for display (same count)
+    private var wordIndex: [String: [Int]] = [:] // Script positions of each normalized word
     private var currentPosition: Int = 0
+    private var consecutiveMisses = 0
     var lastDebugInfo: MatchDebugInfo?
 
     // Configuration (defaults to Mix mode)
     private var config = MatchingConfig.forMode(.mix)
     private let minPhraseWordsForJump = 2  // Need at least this many matching words to jump
+
+    // After this many windows with no match near the current position, the
+    // speaker has probably skipped ahead or gone back; search the whole script
+    // but only accept a long, confident phrase.
+    private let missesBeforeGlobalSearch = 2
+    private let globalMinMatchedWords = 3
+    private let globalMinConfidence = 0.75
+
+    /// Markers keep the display and match arrays aligned but are never spoken:
+    /// "\n" is a line break and "" is a punctuation-only word such as "—".
+    static func isMarker(_ word: String) -> Bool {
+        word == "\n" || word.isEmpty
+    }
 
     func configure(for mode: TrackingMode) {
         config = MatchingConfig.forMode(mode)
@@ -85,13 +110,19 @@ class TextMatcher {
             scriptWords = displayWords.map { $0.lowercased() }
         }
         
+        wordIndex = [:]
+        for (index, word) in scriptWords.enumerated() where !Self.isMarker(word) {
+            wordIndex[word, default: []].append(index)
+        }
+        consecutiveMisses = 0
+
         print("📜 Loaded script with \(scriptWords.count) words")
         print("📜 First 10 words: \(scriptWords.prefix(10).joined(separator: ", "))")
     }
     
     /// Find best match for transcribed text in the script
     /// Uses proximity-weighted scoring to prevent jumping ahead
-    func findMatch(transcribedText: String) -> Int? {
+    func findMatch(transcribedText: String) -> MatchResult? {
         let transcribedWords = MarkdownParser.tokenizeTranscription(transcribedText)
         guard !transcribedWords.isEmpty else {
             print("⚠️ No transcribed words to match")
@@ -115,12 +146,11 @@ class TextMatcher {
         let scriptWordsInRange = Array(scriptWords[startIndex..<endIndex])
         print("🔍 Searching script words [\(startIndex)...\(endIndex-1)]: \(scriptWordsInRange.prefix(10).joined(separator: ", "))...")
         
-        var bestMatch: (index: Int, confidence: Double, matchedWords: Int, proximityBonus: Double)? = nil
+        var bestMatch: (start: Int, end: Int, confidence: Double, matchedWords: Int, proximityBonus: Double)? = nil
         
-        // Score each potential starting position (skip line breaks)
+        // Score each potential starting position (skip markers)
         for scriptIndex in startIndex..<endIndex {
-            // Skip line break markers as starting positions
-            if scriptWords[scriptIndex] == "\n" {
+            if Self.isMarker(scriptWords[scriptIndex]) {
                 continue
             }
             
@@ -129,7 +159,10 @@ class TextMatcher {
                 scriptStartIndex: scriptIndex
             )
             
-            guard result.matchedWords > 0 else { continue }
+            // One fuzzy hit out of several heard words is noise, not position:
+            // with the proximity bonus it used to be enough to creep forward
+            // while the speaker was improvising.
+            guard result.matchedWords >= min(2, transcribedWords.count) else { continue }
             
             // Calculate proximity bonus - positions closer to current get bonus
             let distance = abs(scriptIndex - currentPosition)
@@ -156,14 +189,14 @@ class TextMatcher {
             }
             
             if bestMatch == nil || finalScore > (bestMatch!.confidence + bestMatch!.proximityBonus) {
-                bestMatch = (scriptIndex, result.confidence, result.matchedWords, proximityBonus)
+                bestMatch = (scriptIndex, result.lastMatchedIndex, result.confidence, result.matchedWords, proximityBonus)
             }
         }
         
         // Update debug info
         lastDebugInfo = MatchDebugInfo(
             transcribedWords: transcribedWords,
-            bestMatchIndex: bestMatch?.index,
+            bestMatchIndex: bestMatch?.start,
             bestConfidence: bestMatch?.confidence ?? 0.0,
             searchRange: startIndex...max(startIndex, endIndex-1),
             scriptWordsInRange: scriptWordsInRange,
@@ -174,30 +207,78 @@ class TextMatcher {
         if let match = bestMatch {
             let finalScore = match.confidence + match.proximityBonus
             if finalScore > config.acceptanceThreshold {
-                print("✅ Best match at index \(match.index) (conf: \(String(format: "%.2f", match.confidence)), prox: \(String(format: "%.2f", match.proximityBonus)), words: \(match.matchedWords))")
-                currentPosition = match.index + match.matchedWords
-                return match.index
+                print("✅ Best match at index \(match.start)...\(match.end) (conf: \(String(format: "%.2f", match.confidence)), prox: \(String(format: "%.2f", match.proximityBonus)), words: \(match.matchedWords))")
+                // Resume after the last word actually heard, not after a count of
+                // matches: unmatched words and markers in between were still passed.
+                consecutiveMisses = 0
+                currentPosition = match.end + 1
+                return MatchResult(startIndex: match.start, endIndex: match.end,
+                                   confidence: match.confidence, matchedWords: match.matchedWords)
             }
         }
-        
+
+        if consecutiveMisses >= missesBeforeGlobalSearch,
+           let resync = globalMatch(transcribedWords: transcribedWords) {
+            print("🧭 Re-synced to \(resync.startIndex)...\(resync.endIndex) after \(consecutiveMisses) misses")
+            consecutiveMisses = 0
+            currentPosition = resync.endIndex + 1
+            return resync
+        }
+
+        consecutiveMisses += 1
         print("❌ No match found above threshold")
         return nil
     }
+
+    /// Whole-script search, used only once the windowed search has failed
+    /// repeatedly. Candidates are anchored on an exact hit of the first or
+    /// second heard word so a long script stays cheap to scan.
+    private func globalMatch(transcribedWords: [String]) -> MatchResult? {
+        guard transcribedWords.count >= globalMinMatchedWords else { return nil }
+        var best: (start: Int, end: Int, confidence: Double, matchedWords: Int)?
+
+        let maxDrop = min(2, transcribedWords.count - globalMinMatchedWords + 1)
+        for dropCount in 0..<maxDrop {
+            let words = Array(transcribedWords.dropFirst(dropCount))
+            guard let anchor = words.first, let candidates = wordIndex[anchor] else { continue }
+            for start in candidates {
+                let result = scoreMatch(transcribedWords: words, scriptStartIndex: start)
+                guard result.matchedWords >= globalMinMatchedWords,
+                      result.confidence >= globalMinConfidence else { continue }
+                let isBetter: Bool
+                if let current = best {
+                    isBetter = result.confidence > current.confidence ||
+                        (result.confidence == current.confidence &&
+                         abs(start - currentPosition) < abs(current.start - currentPosition))
+                } else {
+                    isBetter = true
+                }
+                if isBetter {
+                    best = (start, result.lastMatchedIndex, result.confidence, result.matchedWords)
+                }
+            }
+        }
+
+        guard let best else { return nil }
+        return MatchResult(startIndex: best.start, endIndex: best.end,
+                           confidence: best.confidence, matchedWords: best.matchedWords)
+    }
     
     /// Calculate how well the transcribed words match at a script position
-    /// Skips line break markers ("\n") when matching
-    private func scoreMatch(transcribedWords: [String], scriptStartIndex: Int) -> (confidence: Double, matchedWords: Int) {
+    /// Skips markers ("\n" and punctuation-only words) when matching
+    private func scoreMatch(transcribedWords: [String], scriptStartIndex: Int)
+        -> (confidence: Double, matchedWords: Int, lastMatchedIndex: Int) {
         var matchScore = 0.0
         var matchedCount = 0
+        var lastMatchedIndex = scriptStartIndex
         var transcribedIndex = 0
         var scriptIndex = scriptStartIndex
         
-        // Match transcribed words against script words, skipping line breaks
+        // Match transcribed words against script words, skipping markers
         while transcribedIndex < transcribedWords.count && scriptIndex < scriptWords.count {
             let scriptWord = scriptWords[scriptIndex]
             
-            // Skip line break markers in script
-            if scriptWord == "\n" {
+            if Self.isMarker(scriptWord) {
                 scriptIndex += 1
                 continue
             }
@@ -207,6 +288,7 @@ class TextMatcher {
             if transcribedWord == scriptWord {
                 matchScore += 1.0
                 matchedCount += 1
+                lastMatchedIndex = scriptIndex
             } else {
                 let distance = levenshteinDistance(transcribedWord, scriptWord)
                 let maxLen = max(transcribedWord.count, scriptWord.count)
@@ -214,6 +296,7 @@ class TextMatcher {
                     let wordConfidence = 1.0 - (Double(distance) / Double(maxLen))
                     matchScore += wordConfidence
                     matchedCount += 1
+                    lastMatchedIndex = scriptIndex
                 }
             }
             
@@ -221,11 +304,11 @@ class TextMatcher {
             scriptIndex += 1
         }
         
-        guard matchedCount > 0 else { return (0.0, 0) }
+        guard matchedCount > 0 else { return (0.0, 0, scriptStartIndex) }
         
         // Normalize by number of transcribed words
         let confidence = matchScore / Double(transcribedWords.count)
-        return (confidence, matchedCount)
+        return (confidence, matchedCount, lastMatchedIndex)
     }
     
     /// Calculate bonus for positions close to current position
@@ -303,11 +386,13 @@ class TextMatcher {
     
     func reset() {
         currentPosition = 0
+        consecutiveMisses = 0
         lastDebugInfo = nil
     }
     
     func setPosition(_ position: Int) {
         currentPosition = max(0, min(position, scriptWords.count))
+        consecutiveMisses = 0
     }
     
     var wordCount: Int {

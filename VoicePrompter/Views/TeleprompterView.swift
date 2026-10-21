@@ -6,6 +6,8 @@
 //
 
 import SwiftUI
+import Combine
+import UIKit
 
 struct TeleprompterView: View {
     @Environment(\.dismiss) private var dismiss
@@ -13,16 +15,32 @@ struct TeleprompterView: View {
     @StateObject private var voiceTrack = VoiceTrackEngine()
     
     let script: Script
+    // Parsed once. The parser runs several regexes over the whole script and this
+    // view re-renders on every mic level update.
+    private let paragraphs: [[WordItem]]
+    private let scriptWords: [String]
     
     @State private var showingSettings = false
     @State private var isVoiceTrackActive = false
-    @State private var startTime: Date?
+    @State private var isAutoScrolling = false
+    // The clock counts only while playing, across pause and resume.
+    @State private var elapsedBeforePause: TimeInterval = 0
+    @State private var resumedAt: Date?
     @State private var elapsedTime: TimeInterval = 0
     @State private var timer: Timer?
     @State private var showDebugPanel = false
     @State private var showDownloadConfirmation = false
     @State private var startupTask: Task<Void, Never>?
     @State private var startupID: UUID?
+
+    init(script: Script) {
+        self.script = script
+        let plainText = MarkdownParser.extractPlainText(from: script.content)
+        paragraphs = WordFlowView.paragraphs(from: MarkdownParser.splitForDisplay(plainText))
+        scriptWords = MarkdownParser.tokenize(plainText)
+    }
+
+    private var scrollMode: ScrollMode { settings.scrollMode }
 
     private var setupError: String? {
         if case .error(let message) = voiceTrack.state { return message }
@@ -33,8 +51,16 @@ struct TeleprompterView: View {
         voiceTrack.state == .loadingModel || setupError != nil
     }
 
-    private var scriptWords: [String] {
-        MarkdownParser.tokenize(MarkdownParser.extractPlainText(from: script.content))
+    /// Only VoiceTrack moves the highlight; the other modes show plain text.
+    private var highlightedWordIndex: Int {
+        scrollMode == .voiceTrack ? voiceTrack.currentWordIndex : -1
+    }
+
+    /// Fixed Speed is set in lines per second. Convert using the line pitch that
+    /// WordFlowView produces for the current font settings.
+    private var autoScrollPointsPerSecond: Double {
+        let linePitch = settings.fontSize * 1.2 + 6 + settings.fontSize * settings.lineSpacing * 0.5
+        return settings.fixedScrollSpeed * linePitch
     }
     
     var body: some View {
@@ -44,32 +70,25 @@ struct TeleprompterView: View {
                 settings.backgroundColor
                     .ignoresSafeArea()
                 
-                // Content with word highlighting - scrollable with per-word IDs
-                ScrollViewReader { proxy in
-                    ScrollView {
-                        // Spacer at top to allow first words to scroll to tracking position (35% from top)
-                        Spacer()
-                            .frame(height: geometry.size.height * 0.35)
-                        
-                        // Word flow layout with individual IDs for scrolling
-                        WordFlowView(
-                            content: script.content,
-                            currentWordIndex: voiceTrack.currentWordIndex,
-                            fontSize: settings.fontSize,
-                            textColor: settings.textColor,
-                            highlightColor: .yellow,
-                            lineSpacing: settings.lineSpacing
-                        )
-                        .padding(.horizontal, settings.horizontalMargin)
-                        .scaleEffect(x: settings.mirrorMode ? -1 : 1)
-                        
-                        // Spacer at bottom to allow last words to scroll to tracking position
-                        Spacer()
-                            .frame(height: geometry.size.height * 0.65)
+                if scrollMode == .fixedSpeed {
+                    FixedSpeedScrollView(
+                        isScrolling: isAutoScrolling,
+                        pointsPerSecond: autoScrollPointsPerSecond,
+                        viewportHeight: geometry.size.height
+                    ) {
+                        scriptContent(viewportHeight: geometry.size.height)
                     }
-                    .onChange(of: voiceTrack.currentWordIndex) { _, newIndex in
-                        withAnimation(.easeInOut(duration: 0.3)) {
-                            proxy.scrollTo("word-\(newIndex)", anchor: UnitPoint(x: 0.5, y: 0.35))
+                } else {
+                    // Content with word highlighting - scrollable with per-word IDs
+                    ScrollViewReader { proxy in
+                        ScrollView {
+                            scriptContent(viewportHeight: geometry.size.height)
+                        }
+                        .onChange(of: voiceTrack.currentWordIndex) { _, newIndex in
+                            guard scrollMode == .voiceTrack else { return }
+                            withAnimation(.easeInOut(duration: 0.3)) {
+                                proxy.scrollTo("word-\(newIndex)", anchor: UnitPoint(x: 0.5, y: 0.35))
+                            }
                         }
                     }
                 }
@@ -84,18 +103,20 @@ struct TeleprompterView: View {
                 VStack {
                     HStack {
                         // Status indicator
-                        VoiceTrackStatusView(state: voiceTrack.state)
+                        statusPill
                         
                         Spacer()
                         
                         // Debug toggle
-                        Button {
-                            showDebugPanel.toggle()
-                        } label: {
-                            Image(systemName: "ladybug.fill")
-                                .font(.title2)
-                                .foregroundColor(showDebugPanel ? .green : .white.opacity(0.7))
-                                .padding()
+                        if scrollMode == .voiceTrack {
+                            Button {
+                                showDebugPanel.toggle()
+                            } label: {
+                                Image(systemName: "ladybug.fill")
+                                    .font(.title2)
+                                    .foregroundColor(showDebugPanel ? .green : .white.opacity(0.7))
+                                    .padding()
+                            }
                         }
                         
                         // Settings button
@@ -122,112 +143,8 @@ struct TeleprompterView: View {
                     .padding()
                     
                     // Debug panel showing transcription and word log
-                    if showDebugPanel && isVoiceTrackActive {
-                        VStack(alignment: .leading, spacing: 8) {
-                            // Header
-                            HStack {
-                                Text("🐛 DEBUG")
-                                    .font(.caption.bold())
-                                    .foregroundColor(.green)
-                                Spacer()
-                                Text("Word: \(voiceTrack.currentWordIndex)/\(voiceTrack.wordCount)")
-                                    .font(.caption)
-                                    .foregroundColor(.white.opacity(0.7))
-                            }
-                            
-                            Divider().background(Color.white.opacity(0.3))
-                            
-                            // Last heard
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text("🎤 Last heard:")
-                                    .font(.caption2.bold())
-                                    .foregroundColor(.yellow)
-                                
-                                Text(voiceTrack.lastTranscription.isEmpty ? "(listening...)" : "\"\(voiceTrack.lastTranscription)\"")
-                                    .font(.system(.caption, design: .monospaced))
-                                    .foregroundColor(.white)
-                                    .lineLimit(2)
-                            }
-                            
-                            // Current script word
-                            if voiceTrack.currentWordIndex < scriptWords.count {
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text("📍 Current word in script:")
-                                        .font(.caption2.bold())
-                                        .foregroundColor(.cyan)
-                                    
-                                    let startIdx = max(0, voiceTrack.currentWordIndex - 2)
-                                    let endIdx = min(scriptWords.count, voiceTrack.currentWordIndex + 5)
-                                    let contextWords = scriptWords[startIdx..<endIdx]
-                                    let highlightPos = voiceTrack.currentWordIndex - startIdx
-                                    
-                                    HStack(spacing: 4) {
-                                        ForEach(Array(contextWords.enumerated()), id: \.offset) { idx, word in
-                                            Text(word)
-                                                .font(.system(.caption, design: .monospaced))
-                                                .foregroundColor(idx == highlightPos ? .black : .white.opacity(0.7))
-                                                .padding(.horizontal, idx == highlightPos ? 4 : 0)
-                                                .background(idx == highlightPos ? Color.yellow : Color.clear)
-                                                .cornerRadius(2)
-                                        }
-                                    }
-                                }
-                            }
-                            
-                            // Match debug info
-                            if !voiceTrack.lastMatchDebug.isEmpty {
-                                Divider().background(Color.white.opacity(0.3))
-                                
-                                Text("🔍 Match Info:")
-                                    .font(.caption2.bold())
-                                    .foregroundColor(.orange)
-                                
-                                Text(voiceTrack.lastMatchDebug)
-                                    .font(.system(.caption2, design: .monospaced))
-                                    .foregroundColor(.white.opacity(0.8))
-                                    .lineLimit(4)
-                            }
-                            
-                            // Recent transcriptions log
-                            if !voiceTrack.transcriptionLog.isEmpty {
-                                Divider().background(Color.white.opacity(0.3))
-                                
-                                Text("📝 Recent (\(voiceTrack.transcriptionLog.count)):")
-                                    .font(.caption2.bold())
-                                    .foregroundColor(.purple)
-                                
-                                ScrollView(.vertical, showsIndicators: false) {
-                                    VStack(alignment: .leading, spacing: 4) {
-                                        ForEach(voiceTrack.transcriptionLog.prefix(5)) { entry in
-                                            HStack(alignment: .top, spacing: 4) {
-                                                Text(entry.matchedIndex != nil ? "✅" : "❌")
-                                                    .font(.caption2)
-                                                
-                                                VStack(alignment: .leading, spacing: 0) {
-                                                    Text(entry.wordsHeard.joined(separator: " "))
-                                                        .font(.system(.caption2, design: .monospaced))
-                                                        .foregroundColor(.white.opacity(0.9))
-                                                        .lineLimit(1)
-                                                    
-                                                    if let idx = entry.matchedIndex {
-                                                        Text("→ word #\(idx)")
-                                                            .font(.system(.caption2, design: .monospaced))
-                                                            .foregroundColor(.green.opacity(0.8))
-                                                    }
-                                                }
-                                                
-                                                Spacer()
-                                            }
-                                        }
-                                    }
-                                }
-                                .frame(maxHeight: 100)
-                            }
-                        }
-                        .padding()
-                        .background(Color.black.opacity(0.85))
-                        .cornerRadius(12)
-                        .padding(.horizontal)
+                    if showDebugPanel && isVoiceTrackActive && scrollMode == .voiceTrack {
+                        debugPanel
                     }
                     
                     Spacer()
@@ -244,7 +161,7 @@ struct TeleprompterView: View {
                         .padding(.horizontal)
 
                         // Mic level (if enabled)
-                        if settings.showMicLevel {
+                        if settings.showMicLevel && scrollMode == .voiceTrack {
                             MicLevelView(level: voiceTrack.micLevel)
                                 .frame(height: 4)
                                 .padding(.horizontal)
@@ -258,7 +175,8 @@ struct TeleprompterView: View {
                     Spacer()
                     HStack {
                         // Mic source button (bottom left) - only when voice tracking is active
-                        if isVoiceTrackActive, let currentInput = voiceTrack.currentInputSource {
+                        if scrollMode == .voiceTrack, isVoiceTrackActive,
+                           let currentInput = voiceTrack.currentInputSource {
                             Menu {
                                 ForEach(voiceTrack.availableInputSources) { source in
                                     Button {
@@ -284,23 +202,21 @@ struct TeleprompterView: View {
 
                         Spacer()
 
-                        // Play/Pause button (bottom right)
-                        Button {
-                            if isVoiceTrackActive {
-                                stopVoiceTrack()
-                            } else {
-                                startVoiceTrack()
+                        // Play/Pause button (bottom right). Manual mode has nothing to start.
+                        if scrollMode != .manual {
+                            Button {
+                                togglePlayback()
+                            } label: {
+                                Image(systemName: isPlaying ? "stop.fill" : "play.fill")
+                                    .font(.system(size: 16, weight: .semibold))
+                                    .foregroundColor(.white)
+                                    .frame(width: 44, height: 44)
+                                    .background(isPlaying ? Color.red.opacity(0.8) : Color.green.opacity(0.8))
+                                    .clipShape(Circle())
                             }
-                        } label: {
-                            Image(systemName: isVoiceTrackActive ? "stop.fill" : "play.fill")
-                                .font(.system(size: 16, weight: .semibold))
-                                .foregroundColor(.white)
-                                .frame(width: 44, height: 44)
-                                .background(isVoiceTrackActive ? Color.red.opacity(0.8) : Color.green.opacity(0.8))
-                                .clipShape(Circle())
+                            .padding(.trailing, 20)
+                            .padding(.bottom, 30)
                         }
-                        .padding(.trailing, 20)
-                        .padding(.bottom, 30)
                     }
                 }
                 
@@ -308,6 +224,7 @@ struct TeleprompterView: View {
                     LoadingOverlayView(
                         service: voiceTrack.whisperService,
                         error: setupError,
+                        showsOpenSettings: voiceTrack.isMicrophoneDenied,
                         onRetry: { beginVoiceTrack() },
                         onCancel: { stopVoiceTrack() }
                     )
@@ -315,12 +232,16 @@ struct TeleprompterView: View {
             }
         }
         .onAppear {
+            // A teleprompter is read hands-free; do not let the screen lock mid-script.
+            UIApplication.shared.isIdleTimerDisabled = true
             voiceTrack.loadScript(content: script.content, trackingMode: settings.trackingMode)
         }
         .onDisappear {
+            UIApplication.shared.isIdleTimerDisabled = false
             stopVoiceTrack()
+            stopAutoScroll()
         }
-        .sheet(isPresented: $showingSettings) {
+        .sheet(isPresented: $showingSettings, onDismiss: applySettingsChanges) {
             SettingsView()
         }
         .alert("Download Required", isPresented: $showDownloadConfirmation) {
@@ -332,13 +253,217 @@ struct TeleprompterView: View {
             Text("VoiceTrack needs speech recognition files for this device (\(voiceTrack.whisperService.estimatedDownloadSize)). This enables automatic script scrolling based on your voice.\n\nSetup requires an internet connection. After setup, speech recognition works offline.")
         }
     }
+
+    // MARK: - Subviews
+
+    @ViewBuilder
+    private func scriptContent(viewportHeight: CGFloat) -> some View {
+        VStack(spacing: 0) {
+            // Spacer at top to allow first words to scroll to tracking position (35% from top)
+            Color.clear
+                .frame(height: viewportHeight * 0.35)
+            
+            // Word flow layout with individual IDs for scrolling
+            WordFlowView(
+                paragraphs: paragraphs,
+                currentWordIndex: highlightedWordIndex,
+                highlightEnabled: settings.highlightCurrentLine,
+                fontSize: settings.fontSize,
+                textColor: settings.textColor,
+                highlightColor: .yellow,
+                lineSpacing: settings.lineSpacing,
+                onWordTap: scrollMode == .voiceTrack ? { index in jumpToWord(index) } : nil
+            )
+            .equatable()
+            .padding(.horizontal, settings.horizontalMargin)
+            .scaleEffect(x: settings.mirrorMode ? -1 : 1)
+            
+            // Spacer at bottom to allow last words to scroll to tracking position
+            Color.clear
+                .frame(height: viewportHeight * 0.65)
+        }
+    }
+
+    @ViewBuilder
+    private var statusPill: some View {
+        switch scrollMode {
+        case .voiceTrack:
+            VoiceTrackStatusView(state: voiceTrack.state)
+        case .fixedSpeed:
+            StatusPillView(color: isAutoScrolling ? .green : .gray,
+                           text: isAutoScrolling ? "Auto-scroll" : "Paused")
+        case .manual:
+            StatusPillView(color: .gray, text: "Manual")
+        }
+    }
+
+    private var debugPanel: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            // Header
+            HStack {
+                Text("🐛 DEBUG")
+                    .font(.caption.bold())
+                    .foregroundColor(.green)
+                Spacer()
+                Text("Word: \(voiceTrack.currentWordIndex)/\(voiceTrack.wordCount)")
+                    .font(.caption)
+                    .foregroundColor(.white.opacity(0.7))
+            }
+            
+            Divider().background(Color.white.opacity(0.3))
+            
+            // Last heard
+            VStack(alignment: .leading, spacing: 2) {
+                Text("🎤 Last heard:")
+                    .font(.caption2.bold())
+                    .foregroundColor(.yellow)
+                
+                Text(voiceTrack.lastTranscription.isEmpty ? "(listening...)" : "\"\(voiceTrack.lastTranscription)\"")
+                    .font(.system(.caption, design: .monospaced))
+                    .foregroundColor(.white)
+                    .lineLimit(2)
+            }
+            
+            // Current script word
+            if voiceTrack.currentWordIndex < scriptWords.count {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("📍 Current word in script:")
+                        .font(.caption2.bold())
+                        .foregroundColor(.cyan)
+                    
+                    let startIdx = max(0, voiceTrack.currentWordIndex - 2)
+                    let endIdx = min(scriptWords.count, voiceTrack.currentWordIndex + 5)
+                    let contextWords = scriptWords[startIdx..<endIdx]
+                    let highlightPos = voiceTrack.currentWordIndex - startIdx
+                    
+                    HStack(spacing: 4) {
+                        ForEach(Array(contextWords.enumerated()), id: \.offset) { idx, word in
+                            Text(word == "\n" ? "⏎" : (word.isEmpty ? "·" : word))
+                                .font(.system(.caption, design: .monospaced))
+                                .foregroundColor(idx == highlightPos ? .black : .white.opacity(0.7))
+                                .padding(.horizontal, idx == highlightPos ? 4 : 0)
+                                .background(idx == highlightPos ? Color.yellow : Color.clear)
+                                .cornerRadius(2)
+                        }
+                    }
+                }
+            }
+            
+            // Match debug info
+            if !voiceTrack.lastMatchDebug.isEmpty {
+                Divider().background(Color.white.opacity(0.3))
+                
+                Text("🔍 Match Info:")
+                    .font(.caption2.bold())
+                    .foregroundColor(.orange)
+                
+                Text(voiceTrack.lastMatchDebug)
+                    .font(.system(.caption2, design: .monospaced))
+                    .foregroundColor(.white.opacity(0.8))
+                    .lineLimit(4)
+            }
+            
+            // Recent transcriptions log
+            if !voiceTrack.transcriptionLog.isEmpty {
+                Divider().background(Color.white.opacity(0.3))
+                
+                Text("📝 Recent (\(voiceTrack.transcriptionLog.count)):")
+                    .font(.caption2.bold())
+                    .foregroundColor(.purple)
+                
+                ScrollView(.vertical, showsIndicators: false) {
+                    VStack(alignment: .leading, spacing: 4) {
+                        ForEach(voiceTrack.transcriptionLog.prefix(5)) { entry in
+                            HStack(alignment: .top, spacing: 4) {
+                                Text(entry.matchedIndex != nil ? "✅" : "❌")
+                                    .font(.caption2)
+                                
+                                VStack(alignment: .leading, spacing: 0) {
+                                    Text(entry.wordsHeard.joined(separator: " "))
+                                        .font(.system(.caption2, design: .monospaced))
+                                        .foregroundColor(.white.opacity(0.9))
+                                        .lineLimit(1)
+                                    
+                                    if let idx = entry.matchedIndex {
+                                        Text("→ word #\(idx)")
+                                            .font(.system(.caption2, design: .monospaced))
+                                            .foregroundColor(.green.opacity(0.8))
+                                    }
+                                }
+                                
+                                Spacer()
+                            }
+                        }
+                    }
+                }
+                .frame(maxHeight: 100)
+            }
+        }
+        .padding()
+        .background(Color.black.opacity(0.85))
+        .cornerRadius(12)
+        .padding(.horizontal)
+    }
+
+    // MARK: - Playback
+
+    private var isPlaying: Bool {
+        scrollMode == .fixedSpeed ? isAutoScrolling : isVoiceTrackActive
+    }
+
+    private func togglePlayback() {
+        switch scrollMode {
+        case .voiceTrack:
+            if isVoiceTrackActive {
+                stopVoiceTrack()
+            } else {
+                startVoiceTrack()
+            }
+        case .fixedSpeed:
+            if isAutoScrolling {
+                stopAutoScroll()
+            } else {
+                startAutoScroll()
+            }
+        case .manual:
+            break
+        }
+    }
+
+    private func startAutoScroll() {
+        isAutoScrolling = true
+        startTimer()
+    }
+
+    private func stopAutoScroll() {
+        guard isAutoScrolling else { return }
+        isAutoScrolling = false
+        pauseTimer()
+    }
+
+    /// Tapping a word re-syncs VoiceTrack there. Tapping the first word also
+    /// restarts the clock.
+    private func jumpToWord(_ index: Int) {
+        voiceTrack.jump(toWord: index)
+        if index == 0 {
+            elapsedBeforePause = 0
+            elapsedTime = 0
+            if timer != nil { resumedAt = Date() }
+        }
+    }
     
     private func startVoiceTrack() {
-        // Check if model needs to be downloaded first
-        if voiceTrack.whisperService.needsDownload() {
-            showDownloadConfirmation = true
-        } else {
-            beginVoiceTrack()
+        guard startupTask == nil else { return }
+        // Checking the cached model parses the tokenizer file; keep that off the main thread.
+        startupTask = Task {
+            let needsDownload = await voiceTrack.whisperService.needsDownload()
+            startupTask = nil
+            guard !Task.isCancelled else { return }
+            if needsDownload {
+                showDownloadConfirmation = true
+            } else {
+                beginVoiceTrack()
+            }
         }
     }
 
@@ -356,15 +481,12 @@ struct TeleprompterView: View {
                 try Task.checkCancellation()
                 guard startupID == id else { return }
                 isVoiceTrackActive = true
-                startTime = Date()
-                elapsedTime = 0
                 startTimer()
             } catch {
                 // The engine publishes startup errors, including microphone failures.
                 guard startupID == id else { return }
                 isVoiceTrackActive = false
-                timer?.invalidate()
-                timer = nil
+                pauseTimer()
             }
         }
     }
@@ -375,15 +497,36 @@ struct TeleprompterView: View {
         startupID = nil
         voiceTrack.stop()
         isVoiceTrackActive = false
-        timer?.invalidate()
-        timer = nil
+        pauseTimer()
+    }
+
+    /// Settings edited in the sheet take effect without reopening the script.
+    private func applySettingsChanges() {
+        voiceTrack.updateTrackingMode(settings.trackingMode)
+        if scrollMode != .voiceTrack, voiceTrack.state != .idle || isVoiceTrackActive {
+            stopVoiceTrack()
+        }
+        if scrollMode != .fixedSpeed {
+            stopAutoScroll()
+        }
     }
 
     private func startTimer() {
         timer?.invalidate()
+        resumedAt = Date()
         timer = Timer.scheduledTimer(withTimeInterval: 0.1, repeats: true) { _ in
-            if let start = startTime { elapsedTime = Date().timeIntervalSince(start) }
+            if let resumedAt { elapsedTime = elapsedBeforePause + Date().timeIntervalSince(resumedAt) }
         }
+    }
+
+    private func pauseTimer() {
+        timer?.invalidate()
+        timer = nil
+        if let resumedAt {
+            elapsedBeforePause += Date().timeIntervalSince(resumedAt)
+        }
+        resumedAt = nil
+        elapsedTime = elapsedBeforePause
     }
 
     private func formatTime(_ time: TimeInterval) -> String {
@@ -393,22 +536,83 @@ struct TeleprompterView: View {
     }
 }
 
-struct VoiceTrackStatusView: View {
-    let state: VoiceTrackState
-    
+/// Scrolls its content upward at a constant rate for Fixed Speed mode. Dragging
+/// moves the script by hand; the play button pauses and resumes.
+struct FixedSpeedScrollView<Content: View>: View {
+    let isScrolling: Bool
+    let pointsPerSecond: Double
+    let viewportHeight: CGFloat
+    @ViewBuilder let content: () -> Content
+
+    @State private var offset: CGFloat = 0
+    @State private var contentHeight: CGFloat = 0
+    @State private var lastTick: Date?
+    @State private var dragStartOffset: CGFloat?
+    private let ticker = Timer.publish(every: 1.0 / 60.0, on: .main, in: .common).autoconnect()
+
+    private var maxOffset: CGFloat { max(0, contentHeight - viewportHeight) }
+
+    var body: some View {
+        content()
+            .background(
+                GeometryReader { geometry in
+                    Color.clear.preference(key: ContentHeightPreferenceKey.self, value: geometry.size.height)
+                }
+            )
+            .onPreferenceChange(ContentHeightPreferenceKey.self) { contentHeight = $0 }
+            .offset(y: -offset)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+            .clipped()
+            .contentShape(Rectangle())
+            .gesture(
+                DragGesture()
+                    .onChanged { value in
+                        if dragStartOffset == nil { dragStartOffset = offset }
+                        offset = clamp((dragStartOffset ?? 0) - value.translation.height)
+                    }
+                    .onEnded { _ in dragStartOffset = nil }
+            )
+            .onReceive(ticker) { now in
+                guard isScrolling else {
+                    lastTick = nil
+                    return
+                }
+                defer { lastTick = now }
+                guard let last = lastTick else { return }
+                offset = clamp(offset + CGFloat(pointsPerSecond * now.timeIntervalSince(last)))
+            }
+    }
+
+    private func clamp(_ value: CGFloat) -> CGFloat {
+        min(max(0, value), maxOffset)
+    }
+}
+
+nonisolated private struct ContentHeightPreferenceKey: PreferenceKey {
+    static let defaultValue: CGFloat = 0
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
+        value = nextValue()
+    }
+}
+
+struct StatusPillView: View {
+    let color: Color
+    let text: String
+    var showsSpinner = false
+
     var body: some View {
         HStack(spacing: 8) {
-            if case .loadingModel = state {
+            if showsSpinner {
                 ProgressView()
                     .progressViewStyle(CircularProgressViewStyle(tint: .white))
                     .scaleEffect(0.7)
             } else {
                 Circle()
-                    .fill(statusColor)
+                    .fill(color)
                     .frame(width: 12, height: 12)
             }
             
-            Text(statusText)
+            Text(text)
                 .font(.caption)
                 .foregroundColor(.white.opacity(0.9))
         }
@@ -416,6 +620,14 @@ struct VoiceTrackStatusView: View {
         .padding(.vertical, 6)
         .background(Color.black.opacity(0.3))
         .cornerRadius(20)
+    }
+}
+
+struct VoiceTrackStatusView: View {
+    let state: VoiceTrackState
+    
+    var body: some View {
+        StatusPillView(color: statusColor, text: statusText, showsSpinner: state == .loadingModel)
     }
     
     private var statusColor: Color {
@@ -429,6 +641,8 @@ struct VoiceTrackStatusView: View {
         case .matched:
             return .green
         case .paused:
+            return .orange
+        case .interrupted:
             return .orange
         case .error:
             return .red
@@ -447,6 +661,8 @@ struct VoiceTrackStatusView: View {
             return "Tracking"
         case .paused:
             return "Off-script"
+        case .interrupted:
+            return "Interrupted"
         case .error(let message):
             return "Error: \(message)"
         }
@@ -458,6 +674,7 @@ struct VoiceTrackStatusView: View {
 struct LoadingOverlayView: View {
     @ObservedObject var service: WhisperService
     let error: String?
+    var showsOpenSettings = false
     let onRetry: () -> Void
     let onCancel: () -> Void
 
@@ -474,8 +691,18 @@ struct LoadingOverlayView: View {
                     Text(error)
                         .font(.subheadline)
                         .multilineTextAlignment(.center)
-                    Button("Try Again", action: onRetry)
+                    if showsOpenSettings {
+                        // Retrying cannot grant a permission; send the user to Settings.
+                        Button("Open Settings") {
+                            if let url = URL(string: UIApplication.openSettingsURLString) {
+                                UIApplication.shared.open(url)
+                            }
+                        }
                         .buttonStyle(.borderedProminent)
+                    } else {
+                        Button("Try Again", action: onRetry)
+                            .buttonStyle(.borderedProminent)
+                    }
                 } else {
                     if service.isDownloading {
                         ProgressView(value: service.downloadProgress)
@@ -508,25 +735,41 @@ struct LoadingOverlayView: View {
     }
 }
 
-// Word flow layout - displays words with proper horizontal wrapping and paragraph breaks
-struct WordFlowView: View {
-    let content: String
+/// One display word and its index, shared by the display and the matcher.
+struct WordItem: Identifiable, Equatable {
+    let index: Int
+    let word: String
+    var id: Int { index }
+}
+
+// Word flow layout - displays words with proper horizontal wrapping and paragraph breaks.
+// Equatable so SwiftUI skips re-evaluating it when only the mic level changed.
+struct WordFlowView: View, Equatable {
+    let paragraphs: [[WordItem]]
     let currentWordIndex: Int
+    let highlightEnabled: Bool
     let fontSize: Double
     let textColor: Color
     let highlightColor: Color
     let lineSpacing: Double
-    
-    // Use display words (capitalized, with punctuation) but split the same way as TextMatcher
-    private var displayWords: [String] {
-        let plainText = MarkdownParser.extractPlainText(from: content)
-        return MarkdownParser.splitForDisplay(plainText)
+    let onWordTap: ((Int) -> Void)?
+
+    static func == (lhs: WordFlowView, rhs: WordFlowView) -> Bool {
+        lhs.paragraphs == rhs.paragraphs &&
+        lhs.currentWordIndex == rhs.currentWordIndex &&
+        lhs.highlightEnabled == rhs.highlightEnabled &&
+        lhs.fontSize == rhs.fontSize &&
+        lhs.textColor == rhs.textColor &&
+        lhs.highlightColor == rhs.highlightColor &&
+        lhs.lineSpacing == rhs.lineSpacing &&
+        (lhs.onWordTap == nil) == (rhs.onWordTap == nil)
     }
     
-    // Group words into paragraphs (separated by "\n" markers)
-    private var paragraphs: [[(index: Int, word: String)]] {
-        var result: [[(index: Int, word: String)]] = []
-        var currentParagraph: [(index: Int, word: String)] = []
+    /// Group display words from `MarkdownParser.splitForDisplay` into paragraphs
+    /// (separated by "\n" markers), keeping each word's index.
+    static func paragraphs(from displayWords: [String]) -> [[WordItem]] {
+        var result: [[WordItem]] = []
+        var currentParagraph: [WordItem] = []
         
         for (index, word) in displayWords.enumerated() {
             if word == "\n" {
@@ -535,9 +778,9 @@ struct WordFlowView: View {
                     currentParagraph = []
                 }
                 // Add an empty entry for the line break to maintain index
-                result.append([(index: index, word: "\n")])
+                result.append([WordItem(index: index, word: "\n")])
             } else {
-                currentParagraph.append((index: index, word: word))
+                currentParagraph.append(WordItem(index: index, word: word))
             }
         }
         
@@ -560,16 +803,17 @@ struct WordFlowView: View {
                 } else {
                     // Regular paragraph with flowing words
                     FlowLayout(horizontalSpacing: 8, verticalSpacing: fontSize * lineSpacing * 0.5) {
-                        ForEach(paragraph, id: \.index) { item in
+                        ForEach(paragraph) { item in
                             WordView(
                                 word: item.word,
-                                isHighlighted: item.index == currentWordIndex,
+                                isHighlighted: highlightEnabled && item.index == currentWordIndex,
                                 isPast: item.index < currentWordIndex,
                                 fontSize: fontSize,
                                 textColor: textColor,
                                 highlightColor: highlightColor
                             )
                             .id("word-\(item.index)")
+                            .onTapGesture { onWordTap?(item.index) }
                         }
                     }
                 }
@@ -609,21 +853,32 @@ struct WordView: View {
     }
 }
 
-// Proper flow layout using Layout protocol
+// Proper flow layout using Layout protocol. Subview sizes are measured once per
+// layout pass and shared between sizing and placement.
 struct FlowLayout: Layout {
     var horizontalSpacing: CGFloat
     var verticalSpacing: CGFloat
+
+    struct Cache {
+        var sizes: [CGSize]
+    }
+
+    func makeCache(subviews: Subviews) -> Cache {
+        Cache(sizes: subviews.map { $0.sizeThatFits(.unspecified) })
+    }
+
+    func updateCache(_ cache: inout Cache, subviews: Subviews) {
+        cache.sizes = subviews.map { $0.sizeThatFits(.unspecified) }
+    }
     
-    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout Cache) -> CGSize {
         let containerWidth = proposal.width ?? .infinity
         var currentX: CGFloat = 0
         var currentY: CGFloat = 0
         var lineHeight: CGFloat = 0
         var maxWidth: CGFloat = 0
         
-        for subview in subviews {
-            let size = subview.sizeThatFits(.unspecified)
-            
+        for size in cache.sizes {
             // Wrap to next line if needed
             if currentX + size.width > containerWidth && currentX > 0 {
                 currentY += lineHeight + verticalSpacing
@@ -639,15 +894,13 @@ struct FlowLayout: Layout {
         return CGSize(width: maxWidth, height: currentY + lineHeight)
     }
     
-    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout Cache) {
         let containerWidth = bounds.width
         var currentX: CGFloat = 0
         var currentY: CGFloat = 0
         var lineHeight: CGFloat = 0
         
-        for subview in subviews {
-            let size = subview.sizeThatFits(.unspecified)
-            
+        for (subview, size) in zip(subviews, cache.sizes) {
             // Wrap to next line if needed
             if currentX + size.width > containerWidth && currentX > 0 {
                 currentY += lineHeight + verticalSpacing

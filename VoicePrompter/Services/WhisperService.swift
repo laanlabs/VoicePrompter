@@ -1,6 +1,7 @@
 import Foundation
 import Combine
 import OSLog
+import UIKit
 import WhisperKit
 
 @MainActor
@@ -69,6 +70,10 @@ final class WhisperService: ObservableObject {
     private var loadingTask: Task<Void, Error>?
     private var loadID: UUID?
     private var isTranscribing = false
+    /// Engines currently capturing. The loaded model is only released on memory
+    /// pressure while nobody is using it.
+    private(set) var activeSessions = 0
+    private let observers = NotificationObserverStore()
     private let logger = Logger(subsystem: "com.laan.labs.VoicePrompter", category: "SpeechSetup")
     private let silenceThreshold: Float = 0.0005
 
@@ -81,10 +86,39 @@ final class WhisperService: ObservableObject {
         self.cache = SpeechModelCache(downloadRoot: downloadRoot ?? FileManager.default.urls(
             for: .documentDirectory, in: .userDomainMask)[0].appendingPathComponent("huggingface"), model: selected)
         self.backend = backend ?? WhisperKitBackend()
+        observers.add(NotificationCenter.default.addObserver(
+            forName: UIApplication.didReceiveMemoryWarningNotification, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.handleMemoryWarning() }
+        })
     }
 
-    func needsDownload() -> Bool {
-        !isModelLoaded && !(cache.hasModelReceipt && cache.hasModelFiles && cache.hasTokenizer)
+    /// Reads and parses the cached model and tokenizer files, so it runs off the main thread.
+    func needsDownload() async -> Bool {
+        if isModelLoaded { return false }
+        let cache = self.cache
+        let ready = (try? await fileOperation {
+            cache.hasModelReceipt && cache.hasModelFiles && cache.hasTokenizer
+        }) ?? false
+        return !ready
+    }
+
+    func beginSession() { activeSessions += 1 }
+
+    func endSession() { activeSessions = max(0, activeSessions - 1) }
+
+    private func handleMemoryWarning() {
+        guard activeSessions == 0 else { return }
+        Task { await unloadIfIdle() }
+    }
+
+    /// Frees the Core ML models while no engine is capturing. The next start
+    /// reloads them from the verified cache.
+    func unloadIfIdle() async {
+        guard isModelLoaded, loadingTask == nil, !isTranscribing, activeSessions == 0 else { return }
+        logger.notice("Releasing idle speech model under memory pressure")
+        isModelLoaded = false
+        loadingStatus = ""
+        await backend.unload()
     }
 
     func loadModel() async throws {
@@ -154,7 +188,7 @@ final class WhisperService: ObservableObject {
             }
             try Task.checkCancellation()
             // A broken tokenizer cache must not be accepted by Hub's metadata fast path.
-            if !cache.hasTokenizer {
+            if try await !fileOperation({ cache.hasTokenizer }) {
                 try await fileOperation { try cache.invalidateTokenizer() }
             }
             initializing = true
@@ -166,7 +200,8 @@ final class WhisperService: ObservableObject {
             try await backend.prewarm()
             try Task.checkCancellation()
             loadingStatus = "Loading speech recognition…"
-            loadingSubtitle = cache.hasTokenizer ? "Loading the model on your device." : "Finishing language setup. An internet connection may be needed."
+            let hasTokenizer = try await fileOperation { cache.hasTokenizer }
+            loadingSubtitle = hasTokenizer ? "Loading the model on your device." : "Finishing language setup. An internet connection may be needed."
             logger.info("Loading speech model and tokenizer")
             try await backend.load()
             try Task.checkCancellation()

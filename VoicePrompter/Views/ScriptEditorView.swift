@@ -11,6 +11,7 @@ import SwiftData
 struct ScriptEditorView: View {
     @Environment(\.modelContext) private var modelContext
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.scenePhase) private var scenePhase
     
     @StateObject private var settings = AppSettings()
     
@@ -30,8 +31,11 @@ struct ScriptEditorView: View {
         if let script = script {
             _title = State(initialValue: script.title)
             _content = State(initialValue: script.content)
-            _isNewScript = State(initialValue: false)
-            _currentScript = State(initialValue: script)
+            // The demo script is not in the database yet. Treating it as new
+            // inserts it on the first save instead of editing or deleting an
+            // object the model context never saw.
+            _isNewScript = State(initialValue: script.isDemo)
+            _currentScript = State(initialValue: script.isDemo ? nil : script)
         } else {
             _title = State(initialValue: "Untitled Script")
             _content = State(initialValue: "")
@@ -134,9 +138,13 @@ struct ScriptEditorView: View {
         }
         .onDisappear {
             saveTask?.cancel()
-            // Auto-save on exit if there are changes and it's not a brand new empty script
-            if hasUnsavedChanges && (!isNewScript || !content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty) {
-                saveScript()
+            saveIfNeeded()
+        }
+        .onChange(of: scenePhase) { _, phase in
+            // The debounce can be cut short if the app is suspended; save now.
+            if phase != .active {
+                saveTask?.cancel()
+                saveIfNeeded()
             }
         }
         .confirmationDialog("Delete Script", isPresented: $showingDeleteConfirmation, titleVisibility: .visible) {
@@ -159,7 +167,7 @@ struct ScriptEditorView: View {
     
     private var wordCount: Int {
         let plainText = MarkdownParser.extractPlainText(from: content)
-        return plainText.split(separator: " ").count
+        return plainText.split(whereSeparator: { $0.isWhitespace }).count
     }
     
     private var estimatedDuration: TimeInterval {
@@ -176,6 +184,13 @@ struct ScriptEditorView: View {
         return "\(seconds)s"
     }
     
+    /// Auto-save if there are changes and it's not a brand new empty script
+    private func saveIfNeeded() {
+        if hasUnsavedChanges && (!isNewScript || !content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty) {
+            saveScript()
+        }
+    }
+
     private func debouncedSave() {
         saveTask?.cancel()
         saveTask = Task {
@@ -189,14 +204,16 @@ struct ScriptEditorView: View {
     }
     
     private func saveScript() {
+        let resolvedTitle = title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            ? "Untitled Script" : title
         if let script = currentScript {
             // Update existing script
-            script.title = title
+            script.title = resolvedTitle
             script.content = content
             script.updatedAt = Date()
         } else {
             // Create new script ONCE
-            let newScript = Script(title: title, content: content)
+            let newScript = Script(title: resolvedTitle, content: content)
             modelContext.insert(newScript)
             currentScript = newScript
             isNewScript = false

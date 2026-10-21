@@ -29,7 +29,7 @@ final class Script {
     var wordCount: Int {
         // Extract plain text from markdown and count words
         let plainText = MarkdownParser.extractPlainText(from: content)
-        return plainText.split(separator: " ").count
+        return plainText.split(whereSeparator: { $0.isWhitespace }).count
     }
     
     var estimatedDuration: TimeInterval {

@@ -14,6 +14,7 @@ struct ScriptListView: View {
     
     @State private var searchText = ""
     @State private var showingNewScript = false
+    @State private var showingSettings = false
     
     var filteredScripts: [Script] {
         if searchText.isEmpty {
@@ -70,6 +71,13 @@ struct ScriptListView: View {
             .navigationTitle("Scripts")
             .searchable(text: $searchText, prompt: "Search scripts")
             .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button {
+                        showingSettings = true
+                    } label: {
+                        Image(systemName: "gearshape")
+                    }
+                }
                 ToolbarItem(placement: .primaryAction) {
                     Button {
                         showingNewScript = true
@@ -82,6 +90,9 @@ struct ScriptListView: View {
                 NavigationStack {
                     ScriptEditorView(script: nil)
                 }
+            }
+            .sheet(isPresented: $showingSettings) {
+                SettingsView()
             }
         }
     }

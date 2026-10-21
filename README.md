@@ -101,11 +101,12 @@ On first use of VoiceTrack, the app downloads a device-appropriate English Whisp
 
 ### Settings
 
-Access settings from the Script List screen to customize:
+Access settings from the gear button on the Script List screen, or from the teleprompter, to customize:
 - Font size, colors, and spacing
-- Scroll mode (VoiceTrack / Fixed Speed / Manual)
+- Scroll mode: VoiceTrack (follows your speech), Fixed Speed (constant lines per second, drag to reposition), or Manual (scroll by hand)
+- Tracking mode (strict, mix, loose) for how much improvisation VoiceTrack tolerates
 - Mirror mode toggle
-- Microphone level display
+- Microphone level display, mic boost, and voice isolation
 
 ## Architecture
 

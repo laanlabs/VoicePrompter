@@ -101,7 +101,8 @@ final class WhisperServiceTests: XCTestCase {
             try await service.loadModel()
 
             XCTAssertTrue(service.isModelLoaded)
-            XCTAssertFalse(service.needsDownload())
+            let needsDownload = await service.needsDownload()
+            XCTAssertFalse(needsDownload)
         }
     }
 
@@ -159,7 +160,8 @@ final class WhisperServiceTests: XCTestCase {
                     return XCTFail("Expected an initialization error, got \(error)")
                 }
             }
-            XCTAssertTrue(service.needsDownload())
+            let needsDownload = await service.needsDownload()
+            XCTAssertTrue(needsDownload)
 
             backend.prepareError = nil
             try await service.loadModel()
@@ -300,6 +302,8 @@ private final class FakeSpeechModelBackend: SpeechModelBackend {
 private final class FakeAudioCapture: AudioCapturing {
     var onAudioBuffer: (@Sendable (Data) -> Void)?
     var onMicLevel: (@Sendable (Float) -> Void)?
+    var onInterruption: ((AudioInterruptionEvent) -> Void)?
+    var onRouteChange: (() -> Void)?
     var micBoost: Float = 1
     var voiceIsolation = false
     var permissionRequests = 0
