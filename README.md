@@ -2,7 +2,7 @@
 
 <div align="center">
 
-**A native iOS teleprompter app with voice-activated scrolling**
+**A native iOS and macOS teleprompter app with voice-activated scrolling**
 
 VoicePrompter uses on-device Whisper speech recognition to automatically scroll your script as you speak, following your natural pace and handling improvisations seamlessly.
 
@@ -14,7 +14,7 @@ VoicePrompter uses on-device Whisper speech recognition to automatically scroll 
 
 ## Overview
 
-VoicePrompter is a professional teleprompter application for iOS that revolutionizes script reading by automatically scrolling text in sync with your speech. Unlike traditional teleprompters that require manual control or fixed-speed scrolling, VoicePrompter listens to what you're saying and intelligently tracks your position in the script.
+VoicePrompter is a professional teleprompter application for iOS and macOS that revolutionizes script reading by automatically scrolling text in sync with your speech. Unlike traditional teleprompters that require manual control or fixed-speed scrolling, VoicePrompter listens to what you're saying and intelligently tracks your position in the script.
 
 ### Key Feature
 
@@ -29,7 +29,7 @@ VoicePrompter is a professional teleprompter application for iOS that revolution
 ### Core Functionality
 - 🎤 **VoiceTrack Mode** - Automatic scrolling synchronized with your speech
 - 📝 **Markdown Support** - Write scripts in Markdown with full formatting support
-- 📱 **Native iOS Experience** - Built with SwiftUI for smooth, native performance
+- 📱 **Native iOS and macOS Experience** - One SwiftUI codebase, with a native Mac app (not Catalyst)
 - 🔒 **Privacy-First** - All speech recognition happens on-device, no internet required
 - 💾 **Local Storage** - Scripts saved securely on your device with SwiftData
 
@@ -51,8 +51,8 @@ VoicePrompter is a professional teleprompter application for iOS that revolution
 
 ## Requirements
 
-- **iOS 17.0+**
-- **Xcode 15.0+** (for building from source)
+- **iOS 17.0+** or **macOS 14.0+**
+- **Xcode 26+** (for building from source)
 - **Swift 5.9+**
 - Device with microphone access
 
@@ -73,12 +73,14 @@ VoicePrompter is a professional teleprompter application for iOS that revolution
 
 3. Xcode will automatically resolve Swift Package dependencies (WhisperKit)
 
-4. Select your target device or simulator and build:
+4. Select an iPhone/iPad, a simulator, or **My Mac** as the run destination and build:
    - Press `Cmd + R` or click the Run button
 
 ### First Launch
 
 On first use of VoiceTrack, the app downloads a device-appropriate English Whisper model (approximately 150–160 MB). The model is verified and cached locally for future use.
+
+The interface and VoiceTrack also support Spanish, French, German, Japanese, Korean, and Simplified Chinese. VoiceTrack goes by the language each script is written in (or the one chosen under Settings › Script Language); scripts in a language other than English use a separate multilingual Whisper model (approximately 80–150 MB), downloaded the first time one is presented.
 
 **Note:** Make sure you have a stable internet connection for the initial model download.
 
@@ -99,6 +101,22 @@ On first use of VoiceTrack, the app downloads a device-appropriate English Whisp
 4. The teleprompter will automatically scroll to match your speech
 5. If you go off-script, scrolling pauses until you return to the script text
 
+### On the Mac
+
+- Scripts are listed in the sidebar; the editor is the detail pane. `⌘N` creates a script and `⌘↩` presents it.
+- Presenting turns the same window into the teleprompter; make it full screen with the green button if you like. `Space` starts and stops; `Esc` (or the ✕ button) returns to the library.
+- Settings live in the standard Settings window (`⌘,`) and apply to an open teleprompter immediately.
+- VoiceTrack uses the system default input, or any input device chosen from the microphone menu in the teleprompter.
+
+### Recording
+
+- Tap or click the record button beside play (`⌘R` on the Mac) to record the camera and microphone while you read. Press it again to stop. The script text is never part of the video.
+- On the Mac, recordings are saved as `.mov` files in **Movies › VoicePrompter**, named after the script and the time. On iPhone and iPad they are saved to **Photos**; if Photos access is refused, the app offers to share the file instead.
+- The camera button at the top of the teleprompter shows or hides your live picture. Hiding it only changes what you see: recording works either way.
+- While the picture is shown, the button beside it shrinks it to a small window in the corner, or puts it back behind the text. The small window has a red border while recording; tap or click it to bring the picture back behind the text.
+- Settings › Recording chooses the camera, where the picture goes, and how much it is dimmed behind the text. iOS uses the front camera unless another is chosen.
+- The system asks for camera, microphone and (on iOS) Photos access the first time each is used.
+
 ### Settings
 
 Access settings from the gear button on the Script List screen, or from the teleprompter, to customize:
@@ -106,7 +124,7 @@ Access settings from the gear button on the Script List screen, or from the tele
 - Scroll mode: VoiceTrack (follows your speech), Fixed Speed (constant lines per second, drag to reposition), or Manual (scroll by hand)
 - Tracking mode (strict, mix, loose) for how much improvisation VoiceTrack tolerates
 - Mirror mode toggle
-- Microphone level display, mic boost, and voice isolation
+- Microphone level display, mic boost, and voice isolation (voice isolation is iOS only)
 
 ## Architecture
 
@@ -119,14 +137,22 @@ VoicePrompter/
 ├── Models/
 │   ├── Script.swift              # SwiftData model for scripts
 │   └── AppSettings.swift         # User preferences
+├── Platform/
+│   └── Platform.swift            # Small iOS/macOS differences (screen wake, colours, window hooks)
 ├── Services/
 │   ├── VoiceTrackEngine.swift    # Main coordinator for voice tracking
-│   ├── AudioCaptureService.swift # Microphone capture via AVAudioEngine
+│   ├── AudioCapturing.swift      # Capture protocol and shared tap processing
+│   ├── AudioCaptureService.swift # iOS microphone capture (AVAudioSession + AVAudioEngine)
+│   ├── MacAudioCaptureService.swift # macOS microphone capture (Core Audio devices + AVAudioEngine)
+│   ├── CameraRecorder.swift      # Camera + microphone recording to a movie file
 │   ├── WhisperService.swift      # WhisperKit integration wrapper
 │   ├── TextMatcher.swift         # Fuzzy matching algorithm
 │   └── MarkdownParser.swift      # Markdown parsing and rendering
 ├── Views/
-│   ├── ScriptListView.swift      # Main script list/home screen
+│   ├── ScriptListView.swift      # iOS script list/home screen
+│   ├── MacLibraryView.swift      # macOS sidebar + editor window
+│   ├── MacRootView.swift         # macOS window: library, or the teleprompter while presenting
+│   ├── TeleprompterRecording.swift # Record button, camera picture and notices
 │   ├── ScriptEditorView.swift    # Markdown editor
 │   ├── TeleprompterView.swift    # Full-screen presentation view
 │   └── SettingsView.swift        # Display and behavior settings

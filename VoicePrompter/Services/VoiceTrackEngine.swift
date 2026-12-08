@@ -49,11 +49,16 @@ class VoiceTrackEngine: ObservableObject {
     private var transcriptionTask: Task<Void, Never>?
     private var isRunning = false
     private var startupTask: Task<Void, Error>?
+    /// Set while `prepareModel()` is running. A start or stop in the meantime
+    /// clears it and takes over the status.
+    private var preparationID: UUID?
     /// Bumped whenever capture stops so a transcription that finishes late
     /// cannot touch a newer session.
     private var sessionGeneration = 0
     private var consecutiveMisses = 0
     private var consecutiveErrors = 0
+    /// The language the script is in, and so the one to listen for.
+    private(set) var language: ScriptLanguage = .english
     
     // Audio goes to Whisper in short windows with a little overlap. A new window
     // waits for the running transcription instead of cancelling it: cancelling
@@ -72,14 +77,56 @@ class VoiceTrackEngine: ObservableObject {
 
     /// Phrases Whisper tends to invent for near-silent audio. A window that is
     /// nothing but one of these is ignored rather than matched or counted as a miss.
-    private static let hallucinationPhrases: Set<String> = [
-        "thank you", "thanks", "thank you for watching", "thanks for watching",
-        "thanks for listening", "thank you for listening", "please subscribe",
-        "subscribe", "like and subscribe", "you", "bye", "the end", "see you next time",
+    private static let hallucinationPhrases: [ScriptLanguage: [String]] = [
+        .english: [
+            "thank you", "thanks", "thank you for watching", "thanks for watching",
+            "thanks for listening", "thank you for listening", "please subscribe",
+            "subscribe", "like and subscribe", "you", "bye", "the end", "see you next time",
+        ],
+        .spanish: [
+            "gracias", "muchas gracias", "gracias por ver el vídeo", "gracias por ver",
+            "subtítulos realizados por la comunidad de Amara.org", "suscríbete",
+            "suscríbete al canal", "hasta la próxima", "adiós",
+        ],
+        .french: [
+            "merci", "merci beaucoup", "merci d'avoir regardé cette vidéo", "merci d'avoir regardé",
+            "sous-titres réalisés par la communauté d'Amara.org", "sous-titrage Société Radio-Canada",
+            "abonnez-vous", "à bientôt", "au revoir",
+        ],
+        .german: [
+            "danke", "vielen dank", "vielen dank fürs zuschauen", "danke fürs zuschauen",
+            "Untertitel der Amara.org-Community", "Untertitel im Auftrag des ZDF für funk",
+            "bis zum nächsten mal", "tschüss",
+        ],
+        .japanese: [
+            "ご視聴ありがとうございました", "ありがとうございました", "ありがとうございます",
+            "最後までご視聴いただきありがとうございます", "チャンネル登録をお願いいたします",
+            "チャンネル登録お願いします", "おやすみなさい",
+        ],
+        .korean: [
+            "감사합니다", "시청해주셔서 감사합니다", "시청해 주셔서 감사합니다",
+            "구독과 좋아요 부탁드립니다", "다음 영상에서 만나요", "안녕히 계세요",
+        ],
+        .chinese: [
+            "谢谢", "谢谢大家", "谢谢观看", "感谢观看", "谢谢收看", "字幕由Amara.org社区提供",
+            "请不吝点赞 订阅 转发 打赏支持明镜与点点栏目", "请订阅", "再见",
+        ],
     ]
 
-    static func isLikelyHallucination(_ words: [String]) -> Bool {
-        hallucinationPhrases.contains(words.joined(separator: " "))
+    /// The phrases as the matcher sees them, worked out once per language.
+    private static var hallucinationTokens: [ScriptLanguage: Set<String>] = [:]
+
+    static func isLikelyHallucination(_ words: [String], language: ScriptLanguage = .english) -> Bool {
+        let known: Set<String>
+        if let cached = hallucinationTokens[language] {
+            known = cached
+        } else {
+            known = Set((hallucinationPhrases[language] ?? []).map {
+                MarkdownParser.tokenizeTranscription($0, language: language).joined(separator: " ")
+            })
+            hallucinationTokens[language] = known
+        }
+        return known.contains(words.joined(separator: " "))
     }
 
     private var chunkBytes: Int { Int(chunkDuration * sampleRate) * bytesPerSample }
@@ -114,10 +161,13 @@ class VoiceTrackEngine: ObservableObject {
         }
     }
     
-    func loadScript(content: String, trackingMode: TrackingMode = .mix) {
+    func loadScript(content: String, trackingMode: TrackingMode = .mix, language: ScriptLanguage = .english) {
         let plainText = MarkdownParser.extractPlainText(from: content)
-        textMatcher.loadScript(plainText)
+        self.language = language
+        // Chosen now, so asking whether a download is needed asks about the right model.
+        whisperService.select(language: language)
         textMatcher.configure(for: trackingMode)
+        textMatcher.loadScript(plainText, language: language)
         currentWordIndex = 0
         consecutiveMisses = 0
         state = .idle
@@ -142,10 +192,22 @@ class VoiceTrackEngine: ObservableObject {
         }
     }
     
-    /// Configure audio settings before starting
+    /// Apply the microphone settings. Mic boost takes effect at once. Voice
+    /// isolation is part of how capture is set up, so a running session is
+    /// restarted on the spot instead of silently keeping the old value.
     func configureAudio(micBoost: Float, voiceIsolation: Bool) {
         audioCapture.micBoost = micBoost
+        let isolationChanged = audioCapture.voiceIsolation != voiceIsolation
         audioCapture.voiceIsolation = voiceIsolation
+        guard isolationChanged, isRunning, state != .interrupted else { return }
+        audioCapture.stop()
+        do {
+            try audioCapture.start()
+            audioBuffer = Data()
+            refreshInputSources()
+        } catch {
+            failSession(error.localizedDescription)
+        }
     }
 
     /// Refresh available audio input sources
@@ -180,6 +242,7 @@ class VoiceTrackEngine: ObservableObject {
         if let existing = startupTask {
             task = existing
         } else {
+            preparationID = nil
             state = .loadingModel
             isMicrophoneDenied = false
             task = Task {
@@ -187,6 +250,7 @@ class VoiceTrackEngine: ObservableObject {
                 do {
                     try await self.audioCapture.requestPermission()
                     try Task.checkCancellation()
+                    self.whisperService.select(language: self.language)
                     try await self.whisperService.loadModel()
                     try Task.checkCancellation()
                     self.isModelReady = true
@@ -217,7 +281,34 @@ class VoiceTrackEngine: ObservableObject {
         }
     }
     
+    /// Downloads and loads the speech model without opening the microphone, so
+    /// it is ready before a take. Shows the same loading status as a start.
+    func prepareModel() async throws {
+        try Task.checkCancellation()
+        guard !isRunning, startupTask == nil else { return }
+        let id = UUID()
+        preparationID = id
+        state = .loadingModel
+        isMicrophoneDenied = false
+        do {
+            whisperService.select(language: language)
+            try await whisperService.loadModel()
+            try Task.checkCancellation()
+            guard preparationID == id else { return }
+            preparationID = nil
+            isModelReady = true
+            state = .idle
+        } catch {
+            // A start or stop since then owns the status now.
+            guard preparationID == id else { throw error }
+            preparationID = nil
+            state = Task.isCancelled || error is CancellationError ? .idle : .error(error.localizedDescription)
+            throw error
+        }
+    }
+
     func stop() {
+        preparationID = nil
         startupTask?.cancel()
         whisperService.cancelLoading()
         endCapture()
@@ -268,7 +359,7 @@ class VoiceTrackEngine: ObservableObject {
                 consecutiveMisses = 0
                 state = .listening
             } else {
-                failSession("The microphone was interrupted and couldn't restart. Tap Try Again to resume.")
+                failSession(String(localized: "The microphone was interrupted and couldn’t restart. Tap Try Again to resume."))
             }
         }
     }
@@ -314,7 +405,7 @@ class VoiceTrackEngine: ObservableObject {
             print("❌ Transcription error \(consecutiveErrors): \(error.localizedDescription)")
             // One failed window is noise; a run of them means recognition is broken.
             if consecutiveErrors >= errorsBeforeStop {
-                failSession("Speech recognition stopped working. \(error.localizedDescription)")
+                failSession(String(localized: "Speech recognition stopped working. \(error.localizedDescription)"))
             }
             return
         }
@@ -336,9 +427,9 @@ class VoiceTrackEngine: ObservableObject {
         print("🎤 Transcribed: '\(cleanedText)'")
         
         // Get the tokenized words for logging
-        let heardWords = MarkdownParser.tokenizeTranscription(cleanedText)
+        let heardWords = MarkdownParser.tokenizeTranscription(cleanedText, language: language)
 
-        if Self.isLikelyHallucination(heardWords) {
+        if Self.isLikelyHallucination(heardWords, language: language) {
             print("🙈 Ignoring likely hallucination: '\(cleanedText)'")
             return
         }

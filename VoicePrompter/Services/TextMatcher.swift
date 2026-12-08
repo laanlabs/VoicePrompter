@@ -73,17 +73,24 @@ class TextMatcher {
     private var wordIndex: [String: [Int]] = [:] // Script positions of each normalized word
     private var currentPosition: Int = 0
     private var consecutiveMisses = 0
+    private var language: ScriptLanguage = .english
+    private var trackingMode: TrackingMode = .mix
     var lastDebugInfo: MatchDebugInfo?
 
     // Configuration (defaults to Mix mode)
     private var config = MatchingConfig.forMode(.mix)
-    private let minPhraseWordsForJump = 2  // Need at least this many matching words to jump
+    private var minPhraseWordsForJump = 2  // Need at least this many matching words to jump
 
     // After this many windows with no match near the current position, the
     // speaker has probably skipped ahead or gone back; search the whole script
     // but only accept a long, confident phrase.
     private let missesBeforeGlobalSearch = 2
-    private let globalMinMatchedWords = 3
+    private var globalMinMatchedWords = 3
+    /// Japanese morphemes and Chinese characters are shorter than words: a
+    /// second and a half of speech holds about twice as many, and each one
+    /// says less about where the speaker is. Distances and the evidence asked
+    /// for are doubled for them.
+    private var unitScale = 1
     private let globalMinConfidence = 0.75
 
     /// Markers keep the display and match arrays aligned but are never spoken:
@@ -93,14 +100,28 @@ class TextMatcher {
     }
 
     func configure(for mode: TrackingMode) {
-        config = MatchingConfig.forMode(mode)
+        trackingMode = mode
+        unitScale = language.isWrittenWithoutSpaces ? 2 : 1
+        var scaled = MatchingConfig.forMode(mode)
+        scaled.maxSingleWordJump *= unitScale
+        scaled.maxPhraseJump *= unitScale
+        scaled.lookForwardWindow *= unitScale
+        // Korean is compared letter by letter inside each syllable block, and a
+        // word has about twice as many of those as an English word has letters.
+        if language == .korean { scaled.maxFuzzyDistance += 1 }
+        config = scaled
+        minPhraseWordsForJump = 2 * unitScale
+        globalMinMatchedWords = language.isWrittenWithoutSpaces ? 5 : 3
         print("🎛️ TextMatcher configured for \(mode.rawValue) mode")
     }
     
-    func loadScript(_ plainText: String) {
-        // Use consistent splitting for both display and matching
-        displayWords = MarkdownParser.splitForDisplay(plainText)
-        scriptWords = MarkdownParser.tokenize(plainText)
+    func loadScript(_ plainText: String, language: ScriptLanguage = .english) {
+        self.language = language
+        configure(for: trackingMode)
+        // One pass gives the display words and their match tokens, index for index.
+        let units = MarkdownParser.units(in: plainText, language: language)
+        displayWords = units.map(\.display)
+        scriptWords = units.map(\.token)
         currentPosition = 0
         
         // Verify alignment
@@ -123,7 +144,7 @@ class TextMatcher {
     /// Find best match for transcribed text in the script
     /// Uses proximity-weighted scoring to prevent jumping ahead
     func findMatch(transcribedText: String) -> MatchResult? {
-        let transcribedWords = MarkdownParser.tokenizeTranscription(transcribedText)
+        let transcribedWords = MarkdownParser.tokenizeTranscription(transcribedText, language: language)
         guard !transcribedWords.isEmpty else {
             print("⚠️ No transcribed words to match")
             return nil
@@ -133,7 +154,7 @@ class TextMatcher {
         print("🔍 Current position: \(currentPosition)")
         
         // Search window: look back a bit and forward
-        let lookBack = 3
+        let lookBack = 3 * unitScale
         let lookForward = config.lookForwardWindow
         let startIndex = max(0, currentPosition - lookBack)
         let endIndex = min(scriptWords.count, currentPosition + lookForward)
@@ -162,7 +183,7 @@ class TextMatcher {
             // One fuzzy hit out of several heard words is noise, not position:
             // with the proximity bonus it used to be enough to creep forward
             // while the speaker was improvising.
-            guard result.matchedWords >= min(2, transcribedWords.count) else { continue }
+            guard result.matchedWords >= requiredMatches(heard: transcribedWords.count) else { continue }
             
             // Calculate proximity bonus - positions closer to current get bonus
             let distance = abs(scriptIndex - currentPosition)
@@ -264,6 +285,21 @@ class TextMatcher {
                            confidence: best.confidence, matchedWords: best.matchedWords)
     }
     
+    /// How many units have to match before a window says anything about where
+    /// the speaker is. A window with fewer units than that has to match whole.
+    private func requiredMatches(heard count: Int) -> Int {
+        switch language {
+        case .chinese:
+            // Single characters compared by sound: the weakest evidence each.
+            return min(4, count)
+        case .japanese:
+            // Three words, or two out of three: windows often end mid-word.
+            return min(3, max(2, count - 1), count)
+        default:
+            return min(2, count)
+        }
+    }
+
     /// Calculate how well the transcribed words match at a script position
     /// Skips markers ("\n" and punctuation-only words) when matching
     private func scoreMatch(transcribedWords: [String], scriptStartIndex: Int)
@@ -289,9 +325,25 @@ class TextMatcher {
                 matchScore += 1.0
                 matchedCount += 1
                 lastMatchedIndex = scriptIndex
+            } else if scriptIndex + 1 < scriptWords.count,
+                      !Self.isMarker(scriptWords[scriptIndex + 1]),
+                      transcribedWord == scriptWord + scriptWords[scriptIndex + 1] {
+                // Heard as one word what the script writes as two: Korean
+                // spacing, a compound, a word cut differently in Japanese.
+                matchScore += 1.0
+                matchedCount += 2
+                scriptIndex += 1
+                lastMatchedIndex = scriptIndex
+            } else if transcribedIndex + 1 < transcribedWords.count,
+                      transcribedWord + transcribedWords[transcribedIndex + 1] == scriptWord {
+                // And the other way round: two heard words are one script word.
+                matchScore += 2.0
+                matchedCount += 2
+                transcribedIndex += 1
+                lastMatchedIndex = scriptIndex
             } else {
                 let distance = levenshteinDistance(transcribedWord, scriptWord)
-                let maxLen = max(transcribedWord.count, scriptWord.count)
+                let maxLen = max(transcribedWord.unicodeScalars.count, scriptWord.unicodeScalars.count)
                 if maxLen > 0 && distance <= config.maxFuzzyDistance && distance < maxLen / 2 {
                     let wordConfidence = 1.0 - (Double(distance) / Double(maxLen))
                     matchScore += wordConfidence
@@ -312,7 +364,8 @@ class TextMatcher {
     }
     
     /// Calculate bonus for positions close to current position
-    private func calculateProximityBonus(distance: Int, matchedWords: Int) -> Double {
+    private func calculateProximityBonus(distance rawDistance: Int, matchedWords: Int) -> Double {
+        let distance = rawDistance / unitScale
         // Strong bonus for being right at expected position
         if distance == 0 {
             return 0.5
@@ -346,12 +399,14 @@ class TextMatcher {
         }
 
         // Large jumps require very strong evidence
-        return matchedWords >= 3 && confidence >= 0.8
+        return matchedWords >= 3 * unitScale && confidence >= 0.8
     }
     
+    /// Counted in Unicode scalars, so the letters inside a Korean syllable
+    /// block count one by one. For Latin text this is the same as characters.
     private func levenshteinDistance(_ s1: String, _ s2: String) -> Int {
-        let s1Array = Array(s1)
-        let s2Array = Array(s2)
+        let s1Array = Array(s1.unicodeScalars)
+        let s2Array = Array(s2.unicodeScalars)
         let m = s1Array.count
         let n = s2Array.count
         

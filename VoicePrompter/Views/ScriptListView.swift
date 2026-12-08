@@ -8,6 +8,7 @@
 import SwiftUI
 import SwiftData
 
+#if !os(macOS)
 struct ScriptListView: View {
     @Environment(\.modelContext) private var modelContext
     @Query(sort: \Script.updatedAt, order: .reverse) private var scripts: [Script]
@@ -30,31 +31,24 @@ struct ScriptListView: View {
         NavigationStack {
             Group {
                 if scripts.isEmpty {
+                    // One list, so the demo row and the hint share a background.
                     List {
                         NavigationLink {
                             ScriptEditorView(script: .demo)
                         } label: {
                             ScriptRowView(script: .demo)
                         }
-                    }
-                    .frame(maxHeight: 150.0)
 
-                    ContentUnavailableView(
-                        "No Scripts",
-                        systemImage: "doc.text",
-                        description: Text(searchText.isEmpty ? "Tap + to create your first script\nOr try the demo script" : "No scripts match your search")
-                    )
-                    .frame(maxHeight: 200.0)
-                    
-                    Spacer()
-                    
-                    
+                        ContentUnavailableView(
+                            "No Scripts",
+                            systemImage: "doc.text",
+                            description: Text("Tap + to create your first script\nOr try the demo script")
+                        )
+                        .listRowBackground(Color.clear)
+                        .listRowSeparator(.hidden)
+                    }
                 } else if filteredScripts.isEmpty {
-                    ContentUnavailableView(
-                        "No Scripts",
-                        systemImage: "doc.text",
-                        description: Text(searchText.isEmpty ? "Tap + to create your first script" : "No scripts match your search")
-                    )
+                    ContentUnavailableView.search(text: searchText)
                 } else {
                     List {
                         ForEach(filteredScripts) { script in
@@ -77,6 +71,8 @@ struct ScriptListView: View {
                     } label: {
                         Image(systemName: "gearshape")
                     }
+                    .accessibilityLabel("Settings")
+                    .accessibilityIdentifier("scripts.settings")
                 }
                 ToolbarItem(placement: .primaryAction) {
                     Button {
@@ -84,6 +80,8 @@ struct ScriptListView: View {
                     } label: {
                         Image(systemName: "plus")
                     }
+                    .accessibilityLabel("New Script")
+                    .accessibilityIdentifier("scripts.new")
                 }
             }
             .sheet(isPresented: $showingNewScript) {
@@ -105,6 +103,8 @@ struct ScriptListView: View {
         }
     }
 }
+
+#endif
 
 struct ScriptRowView: View {
     let script: Script
@@ -148,17 +148,15 @@ struct ScriptRowView: View {
     }
     
     private func formatDuration(_ duration: TimeInterval) -> String {
-        let minutes = Int(duration) / 60
-        let seconds = Int(duration) % 60
-        if minutes > 0 {
-            return "\(minutes)m \(seconds)s"
-        }
-        return "\(seconds)s"
+        // "2m 5s", written the way the user's language abbreviates it.
+        Duration.seconds(Int(duration)).formatted(.units(allowed: [.minutes, .seconds], width: .narrow))
     }
 }
 
+#if !os(macOS)
 #Preview {
     ScriptListView()
         .modelContainer(for: Script.self, inMemory: true)
 }
+#endif
 

@@ -18,7 +18,7 @@ final class Script {
     
     @Transient var isDemo: Bool = false
     
-    init(title: String = "Untitled Script", content: String = "") {
+    init(title: String = String(localized: "Untitled Script"), content: String = "") {
         self.id = UUID()
         self.title = title
         self.content = content

@@ -7,18 +7,25 @@
 
 import SwiftUI
 import Combine
-import UIKit
 
 struct TeleprompterView: View {
     @Environment(\.dismiss) private var dismiss
-    @StateObject private var settings = AppSettings()
+    #if os(macOS)
+    @Environment(\.openSettings) private var openSettings
+    #endif
+    @ObservedObject private var settings = AppSettings.shared
     @StateObject private var voiceTrack = VoiceTrackEngine()
+    @StateObject private var recorder: CameraRecorder
     
-    let script: Script
-    // Parsed once. The parser runs several regexes over the whole script and this
-    // view re-renders on every mic level update.
-    private let paragraphs: [[WordItem]]
-    private let scriptWords: [String]
+    /// The script's Markdown, as it was when the presentation opened.
+    private let content: String
+    /// Names a recording made during this presentation.
+    private let title: String
+    /// On the Mac the teleprompter takes over the library's window; this hands it back.
+    private let onClose: (() -> Void)?
+    // Parsed once per language. The parser runs several regexes over the whole
+    // script and this view re-renders on every mic level update.
+    @State private var script: ParsedScript
     
     @State private var showingSettings = false
     @State private var isVoiceTrackActive = false
@@ -26,21 +33,36 @@ struct TeleprompterView: View {
     // The clock counts only while playing, across pause and resume.
     @State private var elapsedBeforePause: TimeInterval = 0
     @State private var resumedAt: Date?
-    @State private var elapsedTime: TimeInterval = 0
-    @State private var timer: Timer?
     @State private var showDebugPanel = false
     @State private var showDownloadConfirmation = false
+    @State private var showModelWarning = false
     @State private var startupTask: Task<Void, Never>?
     @State private var startupID: UUID?
+    /// The setup on screen only prepares the speech model; it does not go on to listen.
+    @State private var isPreparingOnly = false
+    @State private var recordCheckTask: Task<Void, Never>?
 
     init(script: Script) {
-        self.script = script
-        let plainText = MarkdownParser.extractPlainText(from: script.content)
-        paragraphs = WordFlowView.paragraphs(from: MarkdownParser.splitForDisplay(plainText))
-        scriptWords = MarkdownParser.tokenize(plainText)
+        self.init(content: script.content, title: script.title)
     }
 
+    /// - Parameter recorder: Supplied by tests; the view otherwise makes its own.
+    init(content: String, title: String = "", recorder: CameraRecorder? = nil, onClose: (() -> Void)? = nil) {
+        self.content = content
+        self.title = title
+        self.onClose = onClose
+        _recorder = StateObject(wrappedValue: recorder ?? CameraRecorder())
+        _script = State(initialValue: ParsedScript(content: content,
+                                                   languageSetting: AppSettings.shared.scriptLanguage))
+    }
+
+    private var paragraphs: [[WordItem]] { script.paragraphs }
+    private var scriptWords: [String] { script.words }
+
     private var scrollMode: ScrollMode { settings.scrollMode }
+
+    /// Controls are drawn in whichever of black or white shows on the chosen background.
+    private var chrome: Color { settings.chromeColor }
 
     private var setupError: String? {
         if case .error(let message) = voiceTrack.state { return message }
@@ -69,12 +91,39 @@ struct TeleprompterView: View {
                 // Background
                 settings.backgroundColor
                     .ignoresSafeArea()
+
+                // The live camera picture: behind the script, or as a small
+                // window in the corner. It is one view that only moves, and it
+                // stays in place (hidden) while the camera is off, so switching
+                // never has to wait for the camera.
+                if let session = recorder.previewSession {
+                    CameraPictureView(
+                        session: session,
+                        cameraID: recorder.isSessionRunning ? recorder.currentCameraID : nil,
+                        isVisible: settings.showCamera && recorder.isSessionRunning,
+                        isMinimized: settings.cameraMinimized,
+                        isRecording: recorder.isRecording,
+                        dimColor: settings.backgroundColor,
+                        dimming: settings.cameraDimming,
+                        miniSize: cameraWindowSize(in: geometry.size),
+                        containerSize: geometry.size,
+                        miniPosition: UnitPoint(x: settings.cameraWindowX, y: settings.cameraWindowY),
+                        onMove: { position in
+                            settings.cameraWindowX = position.x
+                            settings.cameraWindowY = position.y
+                        },
+                        onExpand: { settings.cameraMinimized = false }
+                    )
+                    // The small window sits on top of the script; the full picture under it.
+                    .zIndex(settings.cameraMinimized ? 1 : 0)
+                }
                 
                 if scrollMode == .fixedSpeed {
                     FixedSpeedScrollView(
                         isScrolling: isAutoScrolling,
                         pointsPerSecond: autoScrollPointsPerSecond,
-                        viewportHeight: geometry.size.height
+                        viewportHeight: geometry.size.height,
+                        onReachedEnd: { stopAutoScroll() }
                     ) {
                         scriptContent(viewportHeight: geometry.size.height)
                     }
@@ -95,7 +144,7 @@ struct TeleprompterView: View {
 
                 // Tracking line indicator (35% from top)
                 Rectangle()
-                    .fill(Color.white.opacity(0.1))
+                    .fill(chrome.opacity(0.1))
                     .frame(height: 2)
                     .position(x: geometry.size.width / 2, y: geometry.size.height * 0.35)
                 
@@ -104,6 +153,17 @@ struct TeleprompterView: View {
                     HStack {
                         // Status indicator
                         statusPill
+                            // Hangs below the status, so nothing moves when recording starts.
+                            .overlay(alignment: .bottomLeading) {
+                                ZStack {
+                                    if case .recording(let since) = recorder.status {
+                                        RecordingBadge(since: since)
+                                            .fixedSize()
+                                    }
+                                }
+                                // Its top sits just under the status.
+                                .alignmentGuide(.bottom) { $0[.top] - 8 }
+                            }
                         
                         Spacer()
                         
@@ -114,31 +174,78 @@ struct TeleprompterView: View {
                             } label: {
                                 Image(systemName: "ladybug.fill")
                                     .font(.title2)
-                                    .foregroundColor(showDebugPanel ? .green : .white.opacity(0.7))
-                                    .padding()
+                                    .foregroundColor(showDebugPanel ? .green : chrome.opacity(0.7))
+                                    .padding(.vertical)
+                                    .padding(.horizontal, 8)
                             }
+                            .overlayButtonStyle()
+                            .accessibilityLabel("Tracking Details")
+                            .help("Show what VoiceTrack is hearing")
                         }
                         
+                        // Where the camera picture goes: a small window, or behind the text
+                        if settings.showCamera {
+                            Button {
+                                settings.cameraMinimized.toggle()
+                            } label: {
+                                Image(systemName: settings.cameraMinimized ? "pip.exit" : "pip.enter")
+                                    .font(.title2)
+                                    .foregroundColor(chrome.opacity(0.7))
+                                    .padding(.vertical)
+                                    .padding(.horizontal, 8)
+                            }
+                            .overlayButtonStyle()
+                            .accessibilityLabel(settings.cameraMinimized ? "Show Camera Behind Text" : "Shrink Camera to a Small Window")
+                            .accessibilityIdentifier("teleprompter.cameraSize")
+                            .help(settings.cameraMinimized ? "Show the Camera Behind the Text" : "Shrink the Camera to a Small Window")
+                        }
+
+                        // Camera picture on or off. Recording does not depend on it.
+                        Button {
+                            settings.showCamera.toggle()
+                        } label: {
+                            Image(systemName: settings.showCamera ? "video.fill" : "video.slash.fill")
+                                .font(.title2)
+                                .foregroundColor(chrome.opacity(0.7))
+                                .padding(.vertical)
+                                .padding(.horizontal, 8)
+                        }
+                        .overlayButtonStyle()
+                        .accessibilityLabel("Camera Picture")
+                        .accessibilityValue(settings.showCamera ? "On" : "Off")
+                        .accessibilityIdentifier("teleprompter.camera")
+                        .help(settings.showCamera ? "Hide the Camera Picture" : "Show the Camera Picture")
+
                         // Settings button
                         Button {
-                            showingSettings = true
+                            showSettings()
                         } label: {
                             Image(systemName: "gearshape.fill")
                                 .font(.title2)
-                                .foregroundColor(.white.opacity(0.7))
-                                .padding()
+                                .foregroundColor(chrome.opacity(0.7))
+                                .padding(.vertical)
+                                .padding(.horizontal, 8)
                         }
+                        .overlayButtonStyle()
+                        .accessibilityLabel("Settings")
+                        .accessibilityIdentifier("teleprompter.settings")
+                        .help("Settings")
                         
                         // Exit button
                         Button {
-                            stopVoiceTrack()
-                            dismiss()
+                            close()
                         } label: {
                             Image(systemName: "xmark.circle.fill")
                                 .font(.title2)
-                                .foregroundColor(.white.opacity(0.7))
-                                .padding()
+                                .foregroundColor(chrome.opacity(0.7))
+                                .padding(.vertical)
+                                .padding(.horizontal, 8)
                         }
+                        .overlayButtonStyle()
+                        .keyboardShortcut(.cancelAction)
+                        .accessibilityLabel("Close")
+                        .accessibilityIdentifier("teleprompter.close")
+                        .help("Close (Esc)")
                     }
                     .padding()
                     
@@ -154,15 +261,21 @@ struct TeleprompterView: View {
                         // Elapsed time
                         HStack {
                             Spacer()
-                            Text(formatTime(elapsedTime))
-                                .font(.caption)
-                                .foregroundColor(.white.opacity(0.7))
+                            // Only this label follows the clock, so a running clock
+                            // does not re-render the whole script ten times a second.
+                            TimelineView(.periodic(from: .now, by: 0.25)) { context in
+                                Text(formatTime(elapsed(at: context.date)))
+                                    .font(.caption)
+                                    .monospacedDigit()
+                                    .foregroundColor(chrome.opacity(0.7))
+                            }
+                            .accessibilityIdentifier("teleprompter.elapsed")
                         }
                         .padding(.horizontal)
 
                         // Mic level (if enabled)
                         if settings.showMicLevel && scrollMode == .voiceTrack {
-                            MicLevelView(level: voiceTrack.micLevel)
+                            MicLevelView(level: voiceTrack.micLevel, trackColor: chrome.opacity(0.2))
                                 .frame(height: 4)
                                 .padding(.horizontal)
                         }
@@ -196,28 +309,60 @@ struct TeleprompterView: View {
                                     .background(Color.blue.opacity(0.8))
                                     .clipShape(Circle())
                             }
+                            #if os(macOS)
+                            .menuStyle(.button)
+                            .buttonStyle(.plain)
+                            .menuIndicator(.hidden)
+                            .fixedSize()
+                            #endif
+                            .accessibilityLabel("Microphone")
+                            .help("Choose a microphone")
                             .padding(.leading, 20)
                             .padding(.bottom, 30)
                         }
 
                         Spacer()
 
-                        // Play/Pause button (bottom right). Manual mode has nothing to start.
-                        if scrollMode != .manual {
-                            Button {
-                                togglePlayback()
-                            } label: {
-                                Image(systemName: isPlaying ? "stop.fill" : "play.fill")
-                                    .font(.system(size: 16, weight: .semibold))
-                                    .foregroundColor(.white)
-                                    .frame(width: 44, height: 44)
-                                    .background(isPlaying ? Color.red.opacity(0.8) : Color.green.opacity(0.8))
-                                    .clipShape(Circle())
+                        HStack(spacing: 14) {
+                            // Record video and sound of the read-through
+                            RecordButton(status: recorder.status) {
+                                recordTapped()
                             }
-                            .padding(.trailing, 20)
-                            .padding(.bottom, 30)
+
+                            // Play/Pause button (bottom right). Manual mode has nothing to start.
+                            if scrollMode != .manual {
+                                Button {
+                                    togglePlayback()
+                                } label: {
+                                    Image(systemName: isPlaying ? "stop.fill" : "play.fill")
+                                        .font(.system(size: 16, weight: .semibold))
+                                        .foregroundColor(.white)
+                                        .frame(width: 44, height: 44)
+                                        .background(isPlaying ? Color.red.opacity(0.8) : Color.green.opacity(0.8))
+                                        .clipShape(Circle())
+                                }
+                                .overlayButtonStyle()
+                                .keyboardShortcut(.space, modifiers: [])
+                                .accessibilityLabel(isPlaying ? "Stop" : "Start")
+                                .accessibilityIdentifier("teleprompter.playPause")
+                                .help(isPlaying ? "Stop (Space)" : "Start (Space)")
+                            }
                         }
+                        .padding(.trailing, 20)
+                        .padding(.bottom, 30)
                     }
+                }
+
+                // Where the recording went, or why there is none.
+                if recorder.lastRecording != nil || recorder.savedToPhotos || recorder.errorMessage != nil {
+                    VStack {
+                        Spacer()
+                        RecordingNotice(recorder: recorder)
+                            .padding(.horizontal, 20)
+                            .padding(.bottom, 90)
+                    }
+                    .zIndex(2)
+                    .transition(.opacity)
                 }
                 
                 if showsSetup {
@@ -225,25 +370,65 @@ struct TeleprompterView: View {
                         service: voiceTrack.whisperService,
                         error: setupError,
                         showsOpenSettings: voiceTrack.isMicrophoneDenied,
-                        onRetry: { beginVoiceTrack() },
+                        onRetry: {
+                            if isPreparingOnly { prepareModel() } else { beginVoiceTrack() }
+                        },
                         onCancel: { stopVoiceTrack() }
                     )
+                    .zIndex(3)
                 }
             }
         }
         .onAppear {
             // A teleprompter is read hands-free; do not let the screen lock mid-script.
-            UIApplication.shared.isIdleTimerDisabled = true
-            voiceTrack.loadScript(content: script.content, trackingMode: settings.trackingMode)
+            Platform.setScreenAwake(true)
+            voiceTrack.loadScript(content: content, trackingMode: settings.trackingMode,
+                                  language: script.language)
+            applyCameraSettings()
         }
         .onDisappear {
-            UIApplication.shared.isIdleTimerDisabled = false
-            stopVoiceTrack()
-            stopAutoScroll()
+            shutDown()
         }
-        .sheet(isPresented: $showingSettings, onDismiss: applySettingsChanges) {
+        // Settings can change while this view is up: in the sheet on iOS, in the
+        // separate Settings window on the Mac. Apply each change as it happens.
+        .onChange(of: settings.scrollModeRaw) { _, _ in
+            applyScrollModeChange()
+        }
+        .onChange(of: settings.trackingModeRaw) { _, _ in
+            voiceTrack.updateTrackingMode(settings.trackingMode)
+        }
+        .onChange(of: settings.scriptLanguage) { _, _ in
+            applyScriptLanguageChange()
+        }
+        .onChange(of: settings.micBoost) { _, _ in
+            applyAudioSettings()
+        }
+        .onChange(of: settings.voiceIsolation) { _, _ in
+            applyAudioSettings()
+        }
+        .onChange(of: voiceTrack.state) { _, newState in
+            // The engine can stop on its own mid-session (the microphone went
+            // away, recognition kept failing). Stop the clock with it.
+            if case .error = newState, isVoiceTrackActive {
+                isVoiceTrackActive = false
+                pauseClock()
+            }
+        }
+        .onChange(of: settings.showCamera) { _, _ in
+            applyCameraSettings()
+        }
+        .onChange(of: settings.cameraID) { _, _ in
+            applyCameraSettings()
+        }
+        #if os(macOS)
+        // Closing the window does not always run onDisappear; never leave the
+        // microphone or camera open behind a closed window.
+        .background(WindowObserver(onClose: { shutDown() }))
+        #else
+        .sheet(isPresented: $showingSettings) {
             SettingsView()
         }
+        #endif
         .alert("Download Required", isPresented: $showDownloadConfirmation) {
             Button("Download") {
                 beginVoiceTrack()
@@ -251,6 +436,17 @@ struct TeleprompterView: View {
             Button("Cancel", role: .cancel) { }
         } message: {
             Text("VoiceTrack needs speech recognition files for this device (\(voiceTrack.whisperService.estimatedDownloadSize)). This enables automatic script scrolling based on your voice.\n\nSetup requires an internet connection. After setup, speech recognition works offline.")
+        }
+        .alert("Speech Model Not Ready", isPresented: $showModelWarning) {
+            Button("Prepare Model") {
+                prepareModel()
+            }
+            Button("Continue Anyway") {
+                toggleRecording()
+            }
+            Button("Cancel", role: .cancel) { }
+        } message: {
+            Text("VoiceTrack can’t follow your voice until the speech model is prepared (\(voiceTrack.whisperService.estimatedDownloadSize) download). Please prepare the model before you record, or continue anyway and scroll the script yourself.")
         }
     }
 
@@ -272,6 +468,7 @@ struct TeleprompterView: View {
                 textColor: settings.textColor,
                 highlightColor: .yellow,
                 lineSpacing: settings.lineSpacing,
+                isCompact: script.language.isWrittenWithoutSpaces,
                 onWordTap: scrollMode == .voiceTrack ? { index in jumpToWord(index) } : nil
             )
             .equatable()
@@ -291,9 +488,9 @@ struct TeleprompterView: View {
             VoiceTrackStatusView(state: voiceTrack.state)
         case .fixedSpeed:
             StatusPillView(color: isAutoScrolling ? .green : .gray,
-                           text: isAutoScrolling ? "Auto-scroll" : "Paused")
+                           text: isAutoScrolling ? String(localized: "Auto-scroll") : String(localized: "Paused"))
         case .manual:
-            StatusPillView(color: .gray, text: "Manual")
+            StatusPillView(color: .gray, text: String(localized: "Manual"))
         }
     }
 
@@ -305,7 +502,7 @@ struct TeleprompterView: View {
                     .font(.caption.bold())
                     .foregroundColor(.green)
                 Spacer()
-                Text("Word: \(voiceTrack.currentWordIndex)/\(voiceTrack.wordCount)")
+                Text("\(script.language.nativeName) · Word: \(voiceTrack.currentWordIndex)/\(voiceTrack.wordCount)")
                     .font(.caption)
                     .foregroundColor(.white.opacity(0.7))
             }
@@ -318,7 +515,7 @@ struct TeleprompterView: View {
                     .font(.caption2.bold())
                     .foregroundColor(.yellow)
                 
-                Text(voiceTrack.lastTranscription.isEmpty ? "(listening...)" : "\"\(voiceTrack.lastTranscription)\"")
+                Text(voiceTrack.lastTranscription.isEmpty ? String(localized: "(listening…)") : "\"\(voiceTrack.lastTranscription)\"")
                     .font(.system(.caption, design: .monospaced))
                     .foregroundColor(.white)
                     .lineLimit(2)
@@ -432,13 +629,54 @@ struct TeleprompterView: View {
 
     private func startAutoScroll() {
         isAutoScrolling = true
-        startTimer()
+        startClock()
     }
 
     private func stopAutoScroll() {
         guard isAutoScrolling else { return }
         isAutoScrolling = false
-        pauseTimer()
+        pauseClock()
+    }
+
+    private func showSettings() {
+        #if os(macOS)
+        openSettings()
+        #else
+        showingSettings = true
+        #endif
+    }
+
+    private func close() {
+        shutDown()
+        #if os(macOS)
+        onClose?()
+        #else
+        dismiss()
+        #endif
+    }
+
+    private func shutDown() {
+        Platform.setScreenAwake(false)
+        stopVoiceTrack()
+        stopAutoScroll()
+        // Finishes a recording in progress and turns the camera off.
+        recorder.shutDown()
+    }
+
+    /// Moving the picture between the background and the small window is not
+    /// a camera change; only showing or hiding it, or picking another camera, is.
+    private func applyCameraSettings() {
+        recorder.setPreview(settings.showCamera,
+                            cameraID: settings.cameraID.isEmpty ? nil : settings.cameraID)
+    }
+
+    /// The small camera window: wide on the Mac and in landscape, tall in portrait.
+    private func cameraWindowSize(in size: CGSize) -> CGSize {
+        #if os(macOS)
+        CGSize(width: 220, height: 124)
+        #else
+        size.height > size.width ? CGSize(width: 100, height: 178) : CGSize(width: 178, height: 100)
+        #endif
     }
 
     /// Tapping a word re-syncs VoiceTrack there. Tapping the first word also
@@ -447,18 +685,66 @@ struct TeleprompterView: View {
         voiceTrack.jump(toWord: index)
         if index == 0 {
             elapsedBeforePause = 0
-            elapsedTime = 0
-            if timer != nil { resumedAt = Date() }
+            if resumedAt != nil { resumedAt = Date() }
         }
     }
     
+    // MARK: - Recording
+
+    /// A take recorded before the speech model is on the device would have no
+    /// voice tracking, so starting one in VoiceTrack mode asks first. Stopping
+    /// never asks.
+    private func recordTapped() {
+        guard RecordPreflight.shouldCheckModel(recorderStatus: recorder.status,
+                                               scrollMode: scrollMode,
+                                               voiceTrackState: voiceTrack.state) else {
+            toggleRecording()
+            return
+        }
+        guard recordCheckTask == nil else { return }
+        // Checking the cached model reads files; keep that off the main thread.
+        recordCheckTask = Task {
+            let needsDownload = await voiceTrack.whisperService.needsDownload()
+            recordCheckTask = nil
+            guard !Task.isCancelled else { return }
+            if needsDownload {
+                showModelWarning = true
+            } else {
+                toggleRecording()
+            }
+        }
+    }
+
+    private func toggleRecording() {
+        recorder.toggleRecording(title: title, microphoneID: voiceTrack.currentInputSource?.id)
+    }
+
+    /// Downloads and loads the speech model and stops there, ready for a take.
+    private func prepareModel() {
+        guard startupTask == nil else { return }
+        let id = UUID()
+        startupID = id
+        isPreparingOnly = true
+        startupTask = Task {
+            defer {
+                if startupID == id { startupTask = nil; startupID = nil }
+            }
+            // The engine publishes a failure; the setup screen shows it.
+            try? await voiceTrack.prepareModel()
+        }
+    }
+
     private func startVoiceTrack() {
         guard startupTask == nil else { return }
         // Checking the cached model parses the tokenizer file; keep that off the main thread.
+        let id = UUID()
+        startupID = id
         startupTask = Task {
             let needsDownload = await voiceTrack.whisperService.needsDownload()
+            // A stop while this was checking has already moved on; leave its state alone.
+            guard startupID == id, !Task.isCancelled else { return }
             startupTask = nil
-            guard !Task.isCancelled else { return }
+            startupID = nil
             if needsDownload {
                 showDownloadConfirmation = true
             } else {
@@ -471,38 +757,40 @@ struct TeleprompterView: View {
         guard startupTask == nil else { return }
         let id = UUID()
         startupID = id
+        isPreparingOnly = false
         startupTask = Task {
             defer {
                 if startupID == id { startupTask = nil; startupID = nil }
             }
             do {
-                voiceTrack.configureAudio(micBoost: Float(settings.micBoost), voiceIsolation: settings.voiceIsolation)
+                applyAudioSettings()
                 try await voiceTrack.start()
                 try Task.checkCancellation()
                 guard startupID == id else { return }
                 isVoiceTrackActive = true
-                startTimer()
+                startClock()
             } catch {
                 // The engine publishes startup errors, including microphone failures.
                 guard startupID == id else { return }
                 isVoiceTrackActive = false
-                pauseTimer()
+                pauseClock()
             }
         }
     }
 
     private func stopVoiceTrack() {
+        recordCheckTask?.cancel()
+        recordCheckTask = nil
         startupTask?.cancel()
         startupTask = nil
         startupID = nil
         voiceTrack.stop()
         isVoiceTrackActive = false
-        pauseTimer()
+        pauseClock()
     }
 
-    /// Settings edited in the sheet take effect without reopening the script.
-    private func applySettingsChanges() {
-        voiceTrack.updateTrackingMode(settings.trackingMode)
+    /// Leaving a scroll mode stops whatever that mode had running.
+    private func applyScrollModeChange() {
         if scrollMode != .voiceTrack, voiceTrack.state != .idle || isVoiceTrackActive {
             stopVoiceTrack()
         }
@@ -511,22 +799,35 @@ struct TeleprompterView: View {
         }
     }
 
-    private func startTimer() {
-        timer?.invalidate()
-        resumedAt = Date()
-        timer = Timer.scheduledTimer(withTimeInterval: 0.1, repeats: true) { _ in
-            if let resumedAt { elapsedTime = elapsedBeforePause + Date().timeIntervalSince(resumedAt) }
-        }
+    /// Another language cuts the script into different words and may need the
+    /// other speech model, so tracking starts over from the top.
+    private func applyScriptLanguageChange() {
+        let parsed = ParsedScript(content: content, languageSetting: settings.scriptLanguage)
+        guard parsed.language != script.language else { return }
+        stopVoiceTrack()
+        script = parsed
+        voiceTrack.loadScript(content: content, trackingMode: settings.trackingMode, language: parsed.language)
     }
 
-    private func pauseTimer() {
-        timer?.invalidate()
-        timer = nil
+    private func applyAudioSettings() {
+        voiceTrack.configureAudio(micBoost: Float(settings.micBoost), voiceIsolation: settings.voiceIsolation)
+    }
+
+    /// Starting a clock that is already running keeps the time it has counted.
+    private func startClock() {
+        guard resumedAt == nil else { return }
+        resumedAt = Date()
+    }
+
+    private func pauseClock() {
         if let resumedAt {
             elapsedBeforePause += Date().timeIntervalSince(resumedAt)
         }
         resumedAt = nil
-        elapsedTime = elapsedBeforePause
+    }
+
+    private func elapsed(at date: Date) -> TimeInterval {
+        elapsedBeforePause + max(0, resumedAt.map { date.timeIntervalSince($0) } ?? 0)
     }
 
     private func formatTime(_ time: TimeInterval) -> String {
@@ -536,32 +837,53 @@ struct TeleprompterView: View {
     }
 }
 
+/// A script cut into the words shown on screen and the tokens speech is
+/// matched against, for the language it is followed in.
+struct ParsedScript {
+    let language: ScriptLanguage
+    let paragraphs: [[WordItem]]
+    let words: [String]
+
+    init(content: String, languageSetting: String) {
+        let plainText = MarkdownParser.extractPlainText(from: content)
+        let language = ScriptLanguage.resolve(setting: languageSetting, text: plainText)
+        let units = MarkdownParser.units(in: plainText, language: language)
+        self.language = language
+        paragraphs = WordFlowView.paragraphs(from: units.map(\.display))
+        words = units.map(\.token)
+    }
+}
+
 /// Scrolls its content upward at a constant rate for Fixed Speed mode. Dragging
 /// moves the script by hand; the play button pauses and resumes.
 struct FixedSpeedScrollView<Content: View>: View {
     let isScrolling: Bool
     let pointsPerSecond: Double
     let viewportHeight: CGFloat
+    var onReachedEnd: () -> Void = {}
     @ViewBuilder let content: () -> Content
 
     @State private var offset: CGFloat = 0
     @State private var contentHeight: CGFloat = 0
     @State private var lastTick: Date?
     @State private var dragStartOffset: CGFloat?
-    private let ticker = Timer.publish(every: 1.0 / 60.0, on: .main, in: .common).autoconnect()
+    // Kept in state: as a plain property the timer was thrown away and rebuilt
+    // every time the parent view updated.
+    @State private var ticker = Timer.publish(every: 1.0 / 60.0, on: .main, in: .common).autoconnect()
 
     private var maxOffset: CGFloat { max(0, contentHeight - viewportHeight) }
 
     var body: some View {
-        content()
-            .background(
-                GeometryReader { geometry in
-                    Color.clear.preference(key: ContentHeightPreferenceKey.self, value: geometry.size.height)
-                }
-            )
-            .onPreferenceChange(ContentHeightPreferenceKey.self) { contentHeight = $0 }
-            .offset(y: -offset)
-            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+        // The script is an overlay so this view stays the size of the screen.
+        // Laid out directly, the full-height script stretched the whole
+        // teleprompter with it and pushed the play button off the bottom.
+        Color.clear
+            .overlay(alignment: .top) {
+                content()
+                    .fixedSize(horizontal: false, vertical: true)
+                    .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { contentHeight = $0 }
+                    .offset(y: -offset)
+            }
             .clipped()
             .contentShape(Rectangle())
             .gesture(
@@ -572,6 +894,10 @@ struct FixedSpeedScrollView<Content: View>: View {
                     }
                     .onEnded { _ in dragStartOffset = nil }
             )
+            #if os(macOS)
+            // There is no scroll view here, so the wheel and trackpad are read directly.
+            .background(ScrollWheelReader { delta in offset = clamp(offset - delta) })
+            #endif
             .onReceive(ticker) { now in
                 guard isScrolling else {
                     lastTick = nil
@@ -580,18 +906,13 @@ struct FixedSpeedScrollView<Content: View>: View {
                 defer { lastTick = now }
                 guard let last = lastTick else { return }
                 offset = clamp(offset + CGFloat(pointsPerSecond * now.timeIntervalSince(last)))
+                // Nothing left to scroll: hand control back instead of "playing" a still page.
+                if maxOffset > 0, offset >= maxOffset { onReachedEnd() }
             }
     }
 
     private func clamp(_ value: CGFloat) -> CGFloat {
         min(max(0, value), maxOffset)
-    }
-}
-
-nonisolated private struct ContentHeightPreferenceKey: PreferenceKey {
-    static let defaultValue: CGFloat = 0
-    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
-        value = nextValue()
     }
 }
 
@@ -618,7 +939,8 @@ struct StatusPillView: View {
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 6)
-        .background(Color.black.opacity(0.3))
+        // Dark enough to carry the white label on a light background too.
+        .background(Color.black.opacity(0.6))
         .cornerRadius(20)
     }
 }
@@ -652,19 +974,19 @@ struct VoiceTrackStatusView: View {
     private var statusText: String {
         switch state {
         case .idle:
-            return "Idle"
+            return String(localized: "Idle")
         case .loadingModel:
-            return "Loading..."
+            return String(localized: "Loading…")
         case .listening:
-            return "Listening"
+            return String(localized: "Listening")
         case .matched:
-            return "Tracking"
+            return String(localized: "Tracking")
         case .paused:
-            return "Off-script"
+            return String(localized: "Off-script")
         case .interrupted:
-            return "Interrupted"
+            return String(localized: "Interrupted")
         case .error(let message):
-            return "Error: \(message)"
+            return String(localized: "Error: \(message)")
         }
     }
 }
@@ -694,9 +1016,7 @@ struct LoadingOverlayView: View {
                     if showsOpenSettings {
                         // Retrying cannot grant a permission; send the user to Settings.
                         Button("Open Settings") {
-                            if let url = URL(string: UIApplication.openSettingsURLString) {
-                                UIApplication.shared.open(url)
-                            }
+                            Platform.openMicrophoneSettings()
                         }
                         .buttonStyle(.borderedProminent)
                     } else {
@@ -713,7 +1033,7 @@ struct LoadingOverlayView: View {
                         ProgressView().tint(.white).scaleEffect(1.5)
                             .padding(.vertical, 10)
                     }
-                    Text(service.isLoading ? service.loadingStatus : "Starting microphone…")
+                    Text(service.isLoading ? service.loadingStatus : String(localized: "Starting microphone…"))
                         .font(.title3.bold())
                         .multilineTextAlignment(.center)
                     if service.isLoading && !service.loadingSubtitle.isEmpty {
@@ -752,6 +1072,8 @@ struct WordFlowView: View, Equatable {
     let textColor: Color
     let highlightColor: Color
     let lineSpacing: Double
+    /// Japanese and Chinese are set without gaps between the units.
+    var isCompact = false
     let onWordTap: ((Int) -> Void)?
 
     static func == (lhs: WordFlowView, rhs: WordFlowView) -> Bool {
@@ -762,6 +1084,7 @@ struct WordFlowView: View, Equatable {
         lhs.textColor == rhs.textColor &&
         lhs.highlightColor == rhs.highlightColor &&
         lhs.lineSpacing == rhs.lineSpacing &&
+        lhs.isCompact == rhs.isCompact &&
         (lhs.onWordTap == nil) == (rhs.onWordTap == nil)
     }
     
@@ -802,7 +1125,7 @@ struct WordFlowView: View, Equatable {
                         .id("word-\(paragraph[0].index)")
                 } else {
                     // Regular paragraph with flowing words
-                    FlowLayout(horizontalSpacing: 8, verticalSpacing: fontSize * lineSpacing * 0.5) {
+                    FlowLayout(horizontalSpacing: isCompact ? 0 : 8, verticalSpacing: fontSize * lineSpacing * 0.5) {
                         ForEach(paragraph) { item in
                             WordView(
                                 word: item.word,
@@ -810,7 +1133,8 @@ struct WordFlowView: View, Equatable {
                                 isPast: item.index < currentWordIndex,
                                 fontSize: fontSize,
                                 textColor: textColor,
-                                highlightColor: highlightColor
+                                highlightColor: highlightColor,
+                                horizontalPadding: isCompact ? 1 : 6
                             )
                             .id("word-\(item.index)")
                             .onTapGesture { onWordTap?(item.index) }
@@ -830,13 +1154,14 @@ struct WordView: View {
     let fontSize: Double
     let textColor: Color
     let highlightColor: Color
+    var horizontalPadding: CGFloat = 6
     
     var body: some View {
         Text(word)
             .font(.system(size: fontSize, weight: .medium))
             .foregroundColor(wordColor)
             // Use fixed padding for ALL words to prevent size changes
-            .padding(.horizontal, 6)
+            .padding(.horizontal, horizontalPadding)
             .padding(.vertical, 3)
             .background(isHighlighted ? highlightColor : Color.clear)
             .cornerRadius(4)
@@ -921,12 +1246,13 @@ struct FlowLayout: Layout {
 
 struct MicLevelView: View {
     let level: Float
+    var trackColor = Color.white.opacity(0.2)
     
     var body: some View {
         GeometryReader { geometry in
             ZStack(alignment: .leading) {
                 Rectangle()
-                    .fill(Color.white.opacity(0.2))
+                    .fill(trackColor)
                 
                 Rectangle()
                     .fill(Color.green)

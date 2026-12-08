@@ -1,0 +1,147 @@
+{
+  "sourceLanguage" : "en",
+  "strings" : {
+    "NSCameraUsageDescription" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "VoicePrompter uses your camera to record you reading your script, and to show your picture while you read."
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "VoicePrompter usa la cámara para grabarte mientras lees el guion y para mostrar tu imagen mientras lees."
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "VoicePrompter utilise la caméra pour vous filmer pendant que vous lisez votre script et pour afficher votre image pendant la lecture."
+          }
+        },
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "VoicePrompter verwendet die Kamera, um dich beim Lesen deines Skripts aufzunehmen und dein Bild beim Lesen anzuzeigen."
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "VoicePrompterは、原稿を読む様子を録画し、読んでいる間に映像を表示するためにカメラを使用します。"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "VoicePrompter는 대본을 읽는 모습을 녹화하고 읽는 동안 화면에 영상을 표시하기 위해 카메라를 사용합니다."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "VoicePrompter 使用摄像头录制你朗读讲稿的画面，并在朗读时显示你的画面。"
+          }
+        }
+      }
+    },
+    "NSMicrophoneUsageDescription" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "VoicePrompter uses your microphone to follow along as you speak, automatically scrolling the teleprompter, and to record sound with your video."
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "VoicePrompter usa el micrófono para seguirte mientras hablas, desplazando el teleprompter automáticamente, y para grabar el sonido de tu vídeo."
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "VoicePrompter utilise le micro pour vous suivre pendant que vous parlez, en faisant défiler le prompteur automatiquement, et pour enregistrer le son de votre vidéo."
+          }
+        },
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "VoicePrompter verwendet das Mikrofon, um dir beim Sprechen zu folgen und den Teleprompter automatisch zu scrollen, sowie um den Ton deines Videos aufzunehmen."
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "VoicePrompterは、話す声に合わせてプロンプターを自動的にスクロールし、ビデオの音声を録音するためにマイクを使用します。"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "VoicePrompter는 말하는 속도에 맞춰 프롬프터를 자동으로 스크롤하고 비디오의 소리를 녹음하기 위해 마이크를 사용합니다."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "VoicePrompter 使用麦克风跟随你的讲话自动滚动提词器，并为视频录制声音。"
+          }
+        }
+      }
+    },
+    "NSPhotoLibraryAddUsageDescription" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "VoicePrompter saves the videos you record to your photo library."
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "VoicePrompter guarda los vídeos que grabas en tu fototeca."
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "VoicePrompter enregistre les vidéos que vous filmez dans votre photothèque."
+          }
+        },
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "VoicePrompter sichert die aufgenommenen Videos in deiner Fotomediathek."
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "VoicePrompterは、録画したビデオを写真ライブラリに保存します。"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "VoicePrompter는 녹화한 비디오를 사진 보관함에 저장합니다."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "VoicePrompter 会将你录制的视频存储到照片图库。"
+          }
+        }
+      }
+    }
+  },
+  "version" : "1.0"
+}

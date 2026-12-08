@@ -12,6 +12,15 @@ enum ScrollMode: String, CaseIterable {
     case voiceTrack = "Voice Track"
     case fixedSpeed = "Fixed Speed"
     case manual = "Manual"
+
+    /// The raw values are what is stored, so they stay in English; this is what is shown.
+    var title: LocalizedStringResource {
+        switch self {
+        case .voiceTrack: "Voice Track"
+        case .fixedSpeed: "Fixed Speed"
+        case .manual: "Manual"
+        }
+    }
 }
 
 enum TrackingMode: String, CaseIterable {
@@ -19,16 +28,28 @@ enum TrackingMode: String, CaseIterable {
     case mix = "Mix"
     case loose = "Loose"
 
-    var description: String {
+    var title: LocalizedStringResource {
         switch self {
-        case .strict: return "Precise word-by-word tracking"
-        case .mix: return "Balanced tracking (default)"
-        case .loose: return "Flexible, allows improvisation"
+        case .strict: "Strict"
+        case .mix: "Mix"
+        case .loose: "Loose"
+        }
+    }
+
+    var description: LocalizedStringResource {
+        switch self {
+        case .strict: "Precise word-by-word tracking"
+        case .mix: "Balanced tracking (default)"
+        case .loose: "Flexible, allows improvisation"
         }
     }
 }
 
 class AppSettings: ObservableObject {
+    /// One instance for the whole app, so a change made in Settings reaches a
+    /// teleprompter that is already on screen (on the Mac they are separate windows).
+    static let shared = AppSettings()
+
     @AppStorage("fontSize") var fontSize: Double = 32
     @AppStorage("textColor") var textColorData: Data = try! JSONEncoder().encode(CodableColor.white)
     @AppStorage("backgroundColor") var backgroundColorData: Data = try! JSONEncoder().encode(CodableColor.black)
@@ -42,6 +63,22 @@ class AppSettings: ObservableObject {
     @AppStorage("micBoost") var micBoost: Double = 1.0  // 1.0 to 4.0x gain
     @AppStorage("voiceIsolation") var voiceIsolation: Bool = false
     @AppStorage("trackingMode") var trackingModeRaw: String = TrackingMode.mix.rawValue
+    /// The language VoiceTrack listens for: a `ScriptLanguage` code, or
+    /// `ScriptLanguage.automatic` to go by what each script is written in.
+    @AppStorage("scriptLanguage") var scriptLanguage: String = ScriptLanguage.automatic
+    // Recording. Whether the live camera picture is shown while presenting;
+    // recording works either way. Off, the script sits on the background colour.
+    @AppStorage("showCameraBehindText") var showCamera: Bool = false
+    /// Shown as a small window in the corner instead of behind the script.
+    @AppStorage("cameraMinimized") var cameraMinimized: Bool = false
+    /// Where the small window was dragged to, from 0 to 1 across and down the
+    /// room it has to move in. It starts at the bottom left.
+    @AppStorage("cameraWindowX") var cameraWindowX: Double = 0
+    @AppStorage("cameraWindowY") var cameraWindowY: Double = 1
+    /// How strongly the background colour is laid over the camera picture, to keep the script readable.
+    @AppStorage("cameraDimming") var cameraDimming: Double = 0.45
+    /// Empty means the system's default camera.
+    @AppStorage("cameraID") var cameraID: String = ""
 
     var trackingMode: TrackingMode {
         get { TrackingMode(rawValue: trackingModeRaw) ?? .mix }
@@ -49,29 +86,21 @@ class AppSettings: ObservableObject {
     }
 
     var textColor: Color {
-        get {
-            if let codableColor = try? JSONDecoder().decode(CodableColor.self, from: textColorData) {
-                return codableColor.color
-            }
-            return .white
-        }
-        set {
-            textColorData = (try? JSONEncoder().encode(CodableColor(newValue))) ?? textColorData
-        }
+        get { CodableColor.decode(textColorData)?.color ?? .white }
+        set { textColorData = (try? JSONEncoder().encode(CodableColor(newValue))) ?? textColorData }
     }
-    
+
     var backgroundColor: Color {
-        get {
-            if let codableColor = try? JSONDecoder().decode(CodableColor.self, from: backgroundColorData) {
-                return codableColor.color
-            }
-            return .black
-        }
-        set {
-            backgroundColorData = (try? JSONEncoder().encode(CodableColor(newValue))) ?? backgroundColorData
-        }
+        get { CodableColor.decode(backgroundColorData)?.color ?? .black }
+        set { backgroundColorData = (try? JSONEncoder().encode(CodableColor(newValue))) ?? backgroundColorData }
     }
-    
+
+    /// Colour for the controls drawn over the script. The background is user
+    /// chosen, so white controls would vanish on a light one.
+    var chromeColor: Color {
+        (CodableColor.decode(backgroundColorData) ?? .black).isLight ? .black : .white
+    }
+
     var scrollMode: ScrollMode {
         get {
             ScrollMode(rawValue: scrollModeRaw) ?? .voiceTrack
@@ -88,50 +117,34 @@ struct CodableColor: Codable {
     let green: Double
     let blue: Double
     let alpha: Double
-    
+
     var color: Color {
         Color(red: red, green: green, blue: blue, opacity: alpha)
     }
-    
+
+    /// Relative luminance above the point where black reads better than white.
+    var isLight: Bool {
+        0.2126 * red + 0.7152 * green + 0.0722 * blue > 0.6
+    }
+
+    init(red: Double, green: Double, blue: Double, alpha: Double = 1) {
+        self.red = red
+        self.green = green
+        self.blue = blue
+        self.alpha = alpha
+    }
+
+    /// sRGB components, resolved the same way on iOS and macOS.
     init(_ color: Color) {
-        let uiColor = UIColor(color)
-        var r: CGFloat = 0
-        var g: CGFloat = 0
-        var b: CGFloat = 0
-        var a: CGFloat = 0
-        uiColor.getRed(&r, green: &g, blue: &b, alpha: &a)
-        self.red = Double(r)
-        self.green = Double(g)
-        self.blue = Double(b)
-        self.alpha = Double(a)
+        let resolved = color.resolve(in: EnvironmentValues())
+        self.init(red: Double(resolved.red), green: Double(resolved.green),
+                  blue: Double(resolved.blue), alpha: Double(resolved.opacity))
     }
-    
-    static let white = CodableColor(Color.white)
-    static let black = CodableColor(Color.black)
-}
 
-// Color Codable extension (retroactive conformance)
-extension Color: @retroactive Encodable, @retroactive Decodable {
-    public init(from decoder: Decoder) throws {
-        let container = try decoder.singleValueContainer()
-        let components = try container.decode([Double].self)
-        self = Color(
-            red: components[0],
-            green: components[1],
-            blue: components[2],
-            opacity: components.count > 3 ? components[3] : 1.0
-        )
+    static func decode(_ data: Data) -> CodableColor? {
+        try? JSONDecoder().decode(CodableColor.self, from: data)
     }
-    
-    public func encode(to encoder: Encoder) throws {
-        var container = encoder.singleValueContainer()
-        let uiColor = UIColor(self)
-        var red: CGFloat = 0
-        var green: CGFloat = 0
-        var blue: CGFloat = 0
-        var alpha: CGFloat = 0
-        uiColor.getRed(&red, green: &green, blue: &blue, alpha: &alpha)
-        try container.encode([Double(red), Double(green), Double(blue), Double(alpha)])
-    }
-}
 
+    static let white = CodableColor(red: 1, green: 1, blue: 1)
+    static let black = CodableColor(red: 0, green: 0, blue: 0)
+}

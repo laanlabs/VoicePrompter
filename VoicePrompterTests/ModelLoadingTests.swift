@@ -229,6 +229,62 @@ final class VoiceTrackEngineStartupTests: XCTestCase {
             XCTAssertEqual(audio.stopCalls, 1)
         }
     }
+
+    func testPreparingTheModelLoadsItWithoutTheMicrophone() async throws {
+        try await withTemporaryDirectory { root in
+            let backend = FakeSpeechModelBackend()
+            let service = WhisperService(model: .base, downloadRoot: root, backend: backend)
+            let audio = FakeAudioCapture()
+            let engine = VoiceTrackEngine(whisperService: service, audioCapture: audio)
+            let needsDownloadBefore = await service.needsDownload()
+            XCTAssertTrue(needsDownloadBefore)
+
+            try await engine.prepareModel()
+
+            XCTAssertEqual(backend.downloadCalls, 1)
+            XCTAssertTrue(service.isModelLoaded)
+            XCTAssertTrue(engine.isModelReady)
+            XCTAssertEqual(engine.state, .idle, "preparing must not start listening")
+            XCTAssertEqual(audio.permissionRequests, 0)
+            XCTAssertEqual(audio.startCalls, 0)
+            let needsDownloadAfter = await service.needsDownload()
+            XCTAssertFalse(needsDownloadAfter)
+        }
+    }
+
+    func testCancellingPreparationReturnsToIdle() async throws {
+        try await withTemporaryDirectory { root in
+            let backend = FakeSpeechModelBackend(downloadDelayNanoseconds: 2_000_000_000)
+            let service = WhisperService(model: .base, downloadRoot: root, backend: backend)
+            let engine = VoiceTrackEngine(whisperService: service, audioCapture: FakeAudioCapture())
+            let preparation = Task { try await engine.prepareModel() }
+
+            while backend.downloadCalls == 0 { await Task.yield() }
+            XCTAssertEqual(engine.state, .loadingModel)
+            engine.stop()
+            _ = await preparation.result
+
+            XCTAssertEqual(engine.state, .idle)
+            XCTAssertFalse(service.isModelLoaded)
+        }
+    }
+
+    func testFailedPreparationPublishesTheError() async throws {
+        try await withTemporaryDirectory { root in
+            let backend = FakeSpeechModelBackend()
+            backend.downloadError = URLError(.notConnectedToInternet)
+            let service = WhisperService(model: .base, downloadRoot: root, backend: backend)
+            let engine = VoiceTrackEngine(whisperService: service, audioCapture: FakeAudioCapture())
+
+            do {
+                try await engine.prepareModel()
+                XCTFail("Expected preparation to fail")
+            } catch {
+                XCTAssertEqual(engine.state, .error(error.localizedDescription))
+            }
+            XCTAssertFalse(engine.isModelReady)
+        }
+    }
 }
 
 private enum TestFailure: LocalizedError, Equatable {

@@ -2,14 +2,33 @@ import Foundation
 import CryptoKit
 
 nonisolated enum SpeechModel: String, Sendable {
+    /// English only. More accurate at their size than the multilingual models.
     case tiny, base
+    /// The same two sizes for every other language.
+    case tinyMultilingual, baseMultilingual
 
-    var name: String { "openai_whisper-\(rawValue).en" }
-    var tokenizerRepository: String { "openai/whisper-\(rawValue).en" }
+    var isMultilingual: Bool { self == .tinyMultilingual || self == .baseMultilingual }
+    private var isTiny: Bool { self == .tiny || self == .tinyMultilingual }
+    private var variant: String { (isTiny ? "tiny" : "base") + (isMultilingual ? "" : ".en") }
+
+    var name: String { "openai_whisper-\(variant)" }
+    var tokenizerRepository: String { "openai/whisper-\(variant)" }
 
     // The upstream tiny.en snapshot includes both compiled models and packages.
     // Include those files and the tokenizer in the disclosure.
-    var estimatedDownloadSize: String { self == .tiny ? "~160 MB" : "~150 MB" }
+    var estimatedDownloadSize: String {
+        switch self {
+        case .tiny: "~160 MB"
+        case .tinyMultilingual: "~80 MB"
+        case .base, .baseMultilingual: "~150 MB"
+        }
+    }
+
+    /// This model's size, for English only or for every language.
+    func variant(multilingual: Bool) -> SpeechModel {
+        if isTiny { return multilingual ? .tinyMultilingual : .tiny }
+        return multilingual ? .baseMultilingual : .base
+    }
 
     static func recommended(defaultModel: String, physicalMemory: UInt64) -> SpeechModel {
         defaultModel.contains("tiny") || physicalMemory <= 3 * 1_024 * 1_024 * 1_024 ? .tiny : .base
@@ -161,12 +180,12 @@ nonisolated enum SpeechSetupError: LocalizedError {
 
     var errorDescription: String? {
         switch self {
-        case .incompleteDownload: return "The speech download is incomplete. Please try again to download a fresh copy."
-        case .modelNotLoaded: return "The speech model is not ready. Please try again."
-        case .offline: return "Speech setup needs an internet connection. Connect to Wi-Fi or cellular data, then try again."
-        case .insufficientStorage: return "There is not enough free storage to set up speech recognition. Free some space, then try again."
-        case .download(let detail): return "Couldn’t download the speech files. Please check your connection and try again. \(detail)"
-        case .initialization: return "Couldn’t prepare speech recognition. Tap Try Again to repair the speech download."
+        case .incompleteDownload: return String(localized: "The speech download is incomplete. Please try again to download a fresh copy.")
+        case .modelNotLoaded: return String(localized: "The speech model is not ready. Please try again.")
+        case .offline: return String(localized: "Speech setup needs an internet connection. Connect to Wi-Fi or cellular data, then try again.")
+        case .insufficientStorage: return String(localized: "There is not enough free storage to set up speech recognition. Free some space, then try again.")
+        case .download(let detail): return String(localized: "Couldn’t download the speech files. Please check your connection and try again. \(detail)")
+        case .initialization: return String(localized: "Couldn’t prepare speech recognition. Tap Try Again to repair the speech download.")
         }
     }
 

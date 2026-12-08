@@ -7,13 +7,17 @@
 
 import SwiftUI
 import SwiftData
+#if os(macOS)
+import AppKit
+#endif
 
 struct ScriptEditorView: View {
     @Environment(\.modelContext) private var modelContext
     @Environment(\.dismiss) private var dismiss
     @Environment(\.scenePhase) private var scenePhase
-    
-    @StateObject private var settings = AppSettings()
+    #if os(macOS)
+    @EnvironmentObject private var presenter: TeleprompterPresenter
+    #endif
     
     @State private var title: String
     @State private var content: String
@@ -26,6 +30,9 @@ struct ScriptEditorView: View {
     @State private var saveTask: Task<Void, Never>?
     @State private var showingDeleteConfirmation = false
     @State private var showingTeleprompter = false
+    /// Set by Cancel and by Delete. The view still gets an `onDisappear` after
+    /// either, and must not write the script back then.
+    @State private var isDiscarded = false
     
     init(script: Script?) {
         if let script = script {
@@ -37,7 +44,7 @@ struct ScriptEditorView: View {
             _isNewScript = State(initialValue: script.isDemo)
             _currentScript = State(initialValue: script.isDemo ? nil : script)
         } else {
-            _title = State(initialValue: "Untitled Script")
+            _title = State(initialValue: String(localized: "Untitled Script"))
             _content = State(initialValue: "")
             _isNewScript = State(initialValue: true)
             _currentScript = State(initialValue: nil)
@@ -49,9 +56,13 @@ struct ScriptEditorView: View {
             // Title field at top
             TextField("Script Title", text: $title)
                 .font(.title2.bold())
+                #if os(macOS)
+                .textFieldStyle(.plain)
+                #endif
                 .padding(.horizontal)
                 .padding(.vertical, 12)
-                .background(Color(.systemBackground))
+                .background(Color.editorBackground)
+                .accessibilityIdentifier("editor.title")
                 .onChange(of: title) { _, _ in
                     hasUnsavedChanges = true
                     if !isNewScript {
@@ -65,6 +76,7 @@ struct ScriptEditorView: View {
             TextEditor(text: $content)
                 .font(.system(.body, design: .monospaced))
                 .padding()
+                .accessibilityIdentifier("editor.content")
                 .onChange(of: content) { _, _ in
                     hasUnsavedChanges = true
                     if !isNewScript {
@@ -91,8 +103,40 @@ struct ScriptEditorView: View {
                     .foregroundColor(.secondary)
             }
             .padding()
-            .background(Color(.systemGray6))
+            .background(Color.barBackground)
         }
+        #if os(macOS)
+        .navigationTitle(resolvedTitle)
+        .toolbar {
+            ToolbarItem(placement: .primaryAction) {
+                Button {
+                    present()
+                } label: {
+                    Label("Present", systemImage: "play.fill")
+                }
+                .keyboardShortcut(.return, modifiers: .command)
+                .help("Present (⌘↩)")
+                .accessibilityIdentifier("editor.present")
+                .disabled(isContentEmpty)
+            }
+
+            ToolbarItem {
+                // No destructive role: with it, the toolbar button's action never fired on macOS.
+                Button {
+                    showingDeleteConfirmation = true
+                } label: {
+                    Label("Delete", systemImage: "trash")
+                }
+                .help("Delete Script")
+                .accessibilityIdentifier("editor.delete")
+            }
+        }
+        // Quitting does not wait for the debounce.
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.willTerminateNotification)) { _ in
+            saveTask?.cancel()
+            saveIfNeeded()
+        }
+        #else
         .navigationTitle(isNewScript ? "New Script" : "Edit Script")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
@@ -105,37 +149,46 @@ struct ScriptEditorView: View {
                     Text("Done")
                         .fontWeight(.semibold)
                 }
+                .accessibilityIdentifier("editor.done")
             }
             
             // Present button
             ToolbarItem(placement: .primaryAction) {
                 Button {
-                    // Save before presenting
-                    if hasUnsavedChanges || isNewScript {
-                        saveScript()
-                    }
-                    showingTeleprompter = true
+                    present()
                 } label: {
                     Image(systemName: "play.fill")
                 }
-                .disabled(content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                .accessibilityLabel("Present")
+                .accessibilityIdentifier("editor.present")
+                .disabled(isContentEmpty)
             }
             
             // Cancel/Delete button on the left
             ToolbarItem(placement: .cancellationAction) {
                 if isNewScript {
                     Button("Cancel") {
+                        // Cancel means discard; without this the disappearing
+                        // view auto-saved the script it was asked to drop.
+                        isDiscarded = true
                         dismiss()
                     }
+                    .accessibilityIdentifier("editor.cancel")
                 } else {
                     Button(role: .destructive) {
                         showingDeleteConfirmation = true
                     } label: {
                         Image(systemName: "trash")
                     }
+                    .accessibilityLabel("Delete Script")
+                    .accessibilityIdentifier("editor.delete")
                 }
             }
         }
+        .fullScreenCover(isPresented: $showingTeleprompter) {
+            TeleprompterView(content: content, title: resolvedTitle)
+        }
+        #endif
         .onDisappear {
             saveTask?.cancel()
             saveIfNeeded()
@@ -154,17 +207,16 @@ struct ScriptEditorView: View {
         } message: {
             Text("Are you sure you want to delete this script? This action cannot be undone.")
         }
-        .fullScreenCover(isPresented: $showingTeleprompter) {
-            if let script = currentScript {
-                TeleprompterView(script: script)
-            } else {
-                // Create temporary script for preview (shouldn't happen normally)
-                let tempScript = Script(title: title, content: content)
-                TeleprompterView(script: tempScript)
-            }
-        }
     }
     
+    private var isContentEmpty: Bool {
+        content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    private var resolvedTitle: String {
+        title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? String(localized: "Untitled Script") : title
+    }
+
     private var wordCount: Int {
         let plainText = MarkdownParser.extractPlainText(from: content)
         return plainText.split(whereSeparator: { $0.isWhitespace }).count
@@ -176,17 +228,26 @@ struct ScriptEditorView: View {
     }
     
     private func formatDuration(_ duration: TimeInterval) -> String {
-        let minutes = Int(duration) / 60
-        let seconds = Int(duration) % 60
-        if minutes > 0 {
-            return "\(minutes)m \(seconds)s"
+        // "2m 5s", written the way the user's language abbreviates it.
+        Duration.seconds(Int(duration)).formatted(.units(allowed: [.minutes, .seconds], width: .narrow))
+    }
+
+    private func present() {
+        // Save before presenting
+        if hasUnsavedChanges || isNewScript {
+            saveScript()
         }
-        return "\(seconds)s"
+        #if os(macOS)
+        // The window switches from the library to the teleprompter.
+        presenter.present(title: resolvedTitle, content: content)
+        #else
+        showingTeleprompter = true
+        #endif
     }
     
     /// Auto-save if there are changes and it's not a brand new empty script
     private func saveIfNeeded() {
-        if hasUnsavedChanges && (!isNewScript || !content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty) {
+        if hasUnsavedChanges && (!isNewScript || !isContentEmpty) {
             saveScript()
         }
     }
@@ -204,9 +265,11 @@ struct ScriptEditorView: View {
     }
     
     private func saveScript() {
-        let resolvedTitle = title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            ? "Untitled Script" : title
+        guard !isDiscarded else { return }
         if let script = currentScript {
+            // The script may have been deleted elsewhere while this editor was
+            // still open (the Mac sidebar); a deleted model must not be written.
+            guard !script.isDeleted, script.modelContext != nil else { return }
             // Update existing script
             script.title = resolvedTitle
             script.content = content
@@ -224,17 +287,23 @@ struct ScriptEditorView: View {
     }
     
     private func deleteScript() {
-        if let script = currentScript {
-            modelContext.delete(script)
-            try? modelContext.save()
-            dismiss()
-        }
+        guard let script = currentScript else { return }
+        // A pending or later auto-save would write to the deleted script.
+        saveTask?.cancel()
+        isDiscarded = true
+        modelContext.delete(script)
+        try? modelContext.save()
+        #if !os(macOS)
+        dismiss()
+        #endif
     }
 }
 
+#if !os(macOS)
 #Preview {
     NavigationStack {
         ScriptEditorView(script: nil)
             .modelContainer(for: Script.self, inMemory: true)
     }
 }
+#endif

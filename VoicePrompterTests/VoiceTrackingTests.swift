@@ -29,6 +29,13 @@ final class MarkdownParserTests: XCTestCase {
         XCTAssertEqual(MarkdownParser.extractPlainText(from: markdown), "Intro\nOutro cut kept")
     }
 
+    func testUnderscoresInsideWordsAreNotEmphasis() {
+        XCTAssertEqual(MarkdownParser.extractPlainText(from: "Open file_name and the other_file now"),
+                       "Open file_name and the other_file now")
+        XCTAssertEqual(MarkdownParser.extractPlainText(from: "This is _really_ important, __truly__."),
+                       "This is really important, truly.")
+    }
+
     func testLineBreakMarkersSurviveTokenizing() {
         let tokens = MarkdownParser.tokenize("First line\nSecond line")
         XCTAssertEqual(tokens, ["first", "line", "\n", "second", "line"])
@@ -242,10 +249,15 @@ private final class ScriptedAudioCapture: AudioCapturing {
     var onRouteChange: (() -> Void)?
     var micBoost: Float = 1
     var voiceIsolation = false
+    var startError: Error?
+    private(set) var startCalls = 0
     private(set) var stopCalls = 0
 
     func requestPermission() async throws {}
-    func start() throws {}
+    func start() throws {
+        startCalls += 1
+        if let startError { throw startError }
+    }
     func stop() { stopCalls += 1 }
     func getAvailableInputs() -> [AudioInputSource] { [] }
     func getCurrentInput() -> AudioInputSource? { nil }
@@ -364,6 +376,37 @@ final class VoiceTrackEngineRecoveryTests: XCTestCase {
         XCTAssertEqual(engine.currentWordIndex, 6)
         engine.jump(toWord: 500)
         XCTAssertEqual(engine.currentWordIndex, 9, "clamped to the last word")
+    }
+
+    func testMicBoostAppliesWithoutRestartingCapture() async throws {
+        let backend = ScriptedBackend(transcript: "")
+        let (engine, audio, root) = try await makeEngine(backend: backend)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        engine.configureAudio(micBoost: 2.5, voiceIsolation: false)
+
+        XCTAssertEqual(audio.micBoost, 2.5)
+        XCTAssertEqual(audio.startCalls, 1, "a gain change must not interrupt listening")
+        XCTAssertEqual(audio.stopCalls, 0)
+        XCTAssertEqual(engine.state, .listening)
+    }
+
+    func testVoiceIsolationChangeRestartsARunningSession() async throws {
+        let backend = ScriptedBackend(transcript: "")
+        let (engine, audio, root) = try await makeEngine(backend: backend)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        engine.configureAudio(micBoost: 1, voiceIsolation: true)
+
+        XCTAssertTrue(audio.voiceIsolation)
+        XCTAssertEqual(audio.stopCalls, 1)
+        XCTAssertEqual(audio.startCalls, 2, "capture is rebuilt with the new mode")
+        XCTAssertEqual(engine.state, .listening)
+
+        // If the microphone cannot come back, say so instead of showing "Listening".
+        audio.startError = AudioCaptureError.inputNotFound
+        engine.configureAudio(micBoost: 1, voiceIsolation: false)
+        XCTAssertEqual(engine.state, .error(AudioCaptureError.inputNotFound.localizedDescription))
     }
 
     func testModelIsReleasedOnMemoryPressureOnlyWhenIdle() async throws {

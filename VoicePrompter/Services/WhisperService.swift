@@ -1,7 +1,9 @@
 import Foundation
 import Combine
 import OSLog
+#if canImport(UIKit)
 import UIKit
+#endif
 import WhisperKit
 
 @MainActor
@@ -64,9 +66,17 @@ final class WhisperService: ObservableObject {
     @Published private(set) var isDownloading = false
     @Published private(set) var errorMessage: String?
 
-    let model: SpeechModel
-    private let cache: SpeechModelCache
+    /// The model for English on this device; other languages use the multilingual model of the same size.
+    private let englishModel: SpeechModel
+    private let downloadRoot: URL
+    /// The language to listen for. Set with `select(language:)`.
+    private(set) var language: ScriptLanguage = .english
+    /// The model in memory, which is not the selected one right after a change of language.
+    private var loadedModel: SpeechModel?
     private let backend: any SpeechModelBackend
+
+    var model: SpeechModel { englishModel.variant(multilingual: language.needsMultilingualModel) }
+    private var cache: SpeechModelCache { SpeechModelCache(downloadRoot: downloadRoot, model: model) }
     private var loadingTask: Task<Void, Error>?
     private var loadID: UUID?
     private var isTranscribing = false
@@ -82,14 +92,41 @@ final class WhisperService: ObservableObject {
     init(model: SpeechModel? = nil, downloadRoot: URL? = nil, backend: (any SpeechModelBackend)? = nil) {
         let selected = model ?? SpeechModel.recommended(defaultModel: WhisperKit.recommendedModels().default,
                                                         physicalMemory: ProcessInfo.processInfo.physicalMemory)
-        self.model = selected
-        self.cache = SpeechModelCache(downloadRoot: downloadRoot ?? FileManager.default.urls(
-            for: .documentDirectory, in: .userDomainMask)[0].appendingPathComponent("huggingface"), model: selected)
+        self.englishModel = selected.variant(multilingual: false)
+        self.downloadRoot = downloadRoot ?? Self.defaultDownloadRoot
         self.backend = backend ?? WhisperKitBackend()
+        #if canImport(UIKit)
         observers.add(NotificationCenter.default.addObserver(
             forName: UIApplication.didReceiveMemoryWarningNotification, object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated { self?.handleMemoryWarning() }
         })
+        #endif
+    }
+
+    /// iOS keeps the model where 1.0 put it. On the Mac, downloaded support
+    /// files belong in Application Support, not among the user's documents.
+    private static var defaultDownloadRoot: URL {
+        #if os(macOS)
+        let directory = FileManager.SearchPathDirectory.applicationSupportDirectory
+        #else
+        let directory = FileManager.SearchPathDirectory.documentDirectory
+        #endif
+        return FileManager.default.urls(for: directory, in: .userDomainMask)[0]
+            .appendingPathComponent("huggingface")
+    }
+
+    /// Chooses the language to listen for. English and the other languages use
+    /// different speech models, each downloaded the first time it is needed.
+    /// The model in memory is replaced the next time one is loaded.
+    func select(language: ScriptLanguage) {
+        guard language != self.language else { return }
+        let previousModel = model
+        self.language = language
+        guard model != previousModel else { return }
+        loadingTask?.cancel()
+        isModelLoaded = false
+        loadingStatus = ""
+        errorMessage = nil
     }
 
     /// Reads and parses the cached model and tokenizer files, so it runs off the main thread.
@@ -117,6 +154,7 @@ final class WhisperService: ObservableObject {
         guard isModelLoaded, loadingTask == nil, !isTranscribing, activeSessions == 0 else { return }
         logger.notice("Releasing idle speech model under memory pressure")
         isModelLoaded = false
+        loadedModel = nil
         loadingStatus = ""
         await backend.unload()
     }
@@ -156,22 +194,28 @@ final class WhisperService: ObservableObject {
         isLoading = true
         errorMessage = nil
         downloadProgress = 0
-        loadingStatus = "Checking speech files…"
+        loadingStatus = String(localized: "Checking speech files…")
         loadingSubtitle = ""
         logger.info("Starting speech setup: \(self.model.name, privacy: .public)")
         var initializing = false
         defer { isLoading = false; isDownloading = false; loadingSubtitle = "" }
 
+        // A change of language during setup cancels it; these stay the ones it began with.
+        let model = self.model
+        let cache = self.cache
         do {
-            let cache = self.cache
+            if let loadedModel, loadedModel != model {
+                await backend.unload()
+                self.loadedModel = nil
+            }
             try await fileOperation { try cache.prepareStorage() }
             let valid = try await fileOperation { try cache.modelIsValid() }
             try Task.checkCancellation()
             if !valid {
                 try await fileOperation { try cache.removeLegacyDownloads() }
                 try await fileOperation { try cache.invalidateModel() }
-                loadingStatus = "Downloading speech model…"
-                loadingSubtitle = "\(estimatedDownloadSize). Keep the app open while downloading."
+                loadingStatus = String(localized: "Downloading speech model…")
+                loadingSubtitle = String(localized: "\(model.estimatedDownloadSize). Keep the app open while downloading.")
                 isDownloading = true
                 logger.info("Downloading speech model")
                 try await backend.download(model: model, root: cache.downloadRoot) { [weak self] fraction in
@@ -183,7 +227,7 @@ final class WhisperService: ObservableObject {
                 }
                 try Task.checkCancellation()
                 isDownloading = false
-                loadingStatus = "Verifying speech files…"
+                loadingStatus = String(localized: "Verifying speech files…")
                 try await fileOperation { try cache.recordDownload() }
             }
             try Task.checkCancellation()
@@ -192,24 +236,28 @@ final class WhisperService: ObservableObject {
                 try await fileOperation { try cache.invalidateTokenizer() }
             }
             initializing = true
-            loadingStatus = "Preparing speech recognition…"
-            loadingSubtitle = "First-time preparation can take a few minutes. You can cancel at any time."
+            loadingStatus = String(localized: "Preparing speech recognition…")
+            loadingSubtitle = String(localized: "First-time preparation can take a few minutes. You can cancel at any time.")
             logger.info("Prewarming speech model")
             try await backend.prepare(folder: cache.modelFolder, tokenizerRoot: cache.downloadRoot)
             try Task.checkCancellation()
             try await backend.prewarm()
             try Task.checkCancellation()
-            loadingStatus = "Loading speech recognition…"
+            loadingStatus = String(localized: "Loading speech recognition…")
             let hasTokenizer = try await fileOperation { cache.hasTokenizer }
-            loadingSubtitle = hasTokenizer ? "Loading the model on your device." : "Finishing language setup. An internet connection may be needed."
+            loadingSubtitle = hasTokenizer ? String(localized: "Loading the model on your device.")
+                : String(localized: "Finishing language setup. An internet connection may be needed.")
             logger.info("Loading speech model and tokenizer")
             try await backend.load()
             try Task.checkCancellation()
+            guard model == self.model else { throw CancellationError() }
+            loadedModel = model
             isModelLoaded = true
-            loadingStatus = "Ready"
+            loadingStatus = String(localized: "Ready")
             logger.info("Speech model ready")
         } catch {
             await backend.unload()
+            loadedModel = nil
             isModelLoaded = false
             if Task.isCancelled || error is CancellationError || (error as NSError).code == NSURLErrorCancelled {
                 loadingStatus = ""
@@ -281,7 +329,7 @@ final class WhisperService: ObservableObject {
         // Transcribe with WhisperKit
         let decodeOptions = DecodingOptions(
             task: .transcribe,
-            language: "en",
+            language: language.rawValue,
             temperature: 0.0,
             skipSpecialTokens: true,
             withoutTimestamps: true,
